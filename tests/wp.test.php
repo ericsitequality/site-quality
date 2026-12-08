@@ -35,6 +35,45 @@ check('words: caption tag does not count, its text does', erics_site_quality_wor
 check('words: short text drawn by a builder is unknown', erics_site_quality_words('[vc_row][vc_column text="hello there"][/vc_column][/vc_row] hi'), null);
 check('words: long text with a builder tag is counted', erics_site_quality_words('[quiz id="3"] ' . str_repeat('word ', 400)), 400);
 check('words: accents', erics_site_quality_words('café déjà vu'), 3);
+check('words: paragraphs stored on one line do not run together', erics_site_quality_words('<p>One two.</p><p>Three <b>f</b>our</p><ul><li>five</li><li>six</li></ul>'), 6);
+// Text kept for a page beside its main text: a product's short description, custom fields, a builder's field.
+$field = 'Plenty of power behind the play button, and room to grow later.';
+check('words: text in other fields is added to the main text', erics_site_quality_words('<p>One two three.</p>', array('<ul><li>Four words right here</li></ul>', $field)), 3 + 4 + 12);
+check('words: a copy of what is already counted is not counted twice', erics_site_quality_words('<p>' . $field . '</p>', array($field, strtoupper($field), 'Another piece of real text')), 12 + 5);
+check('words: settings, addresses and code are not text', erics_site_quality_words('Hi there', array('Open Sans', 'top left', 'https://example.com/a b c d', '2024-05-07 10:00:00', 'a{color:red} b c d e', 'display: flex; margin: auto; color: red')), 2);
+check('words: text inside a list kept as JSON is found, its styling is not', erics_site_quality_words('', array(wp_json_encode(array(array('settings' => array('title' => 'A heading of five words', 'custom_css' => 'four plain words here', 'link' => array('url' => 'one two three four')), 'elements' => array(array('settings' => array('editor' => '<p>Body text of five words</p>')))))))), 10);
+check('words: text inside a serialized list is found', erics_site_quality_words('', array(serialize(array('a' => array('text' => 'Five plain words in here', 'id' => 'abcdefghijklmnop'))))), 5);
+check('words: short text on a page a builder keeps is unknown', erics_site_quality_words('Two words', array(), true), null);
+check('words: a builder page with enough text in its field is counted', erics_site_quality_words('', array(wp_json_encode(array('text' => 'A sentence of six words here. ' . str_repeat('word ', 300)))), true), 306);
+check('words: a short page with a block drawn by code is unknown', erics_site_quality_words('<!-- wp:latest-posts {"postsToShow":3} /--> hi'), null);
+check('words: a short page of plain blocks is counted', erics_site_quality_words("<!-- wp:paragraph {\"align\":\"center\"} --><p>hi there</p><!-- /wp:paragraph -->\n\n<!-- wp:paragraph --><p>again</p><!-- /wp:paragraph -->"), 3);
+$pattern = (int) wp_insert_post(array('post_title' => 'Esq Pattern', 'post_status' => 'publish', 'post_type' => 'wp_block', 'post_content' => '<p>Five words in the pattern</p>'));
+check('words: a saved pattern the page points to is read', erics_site_quality_words('<!-- wp:block {"ref":' . $pattern . '} /--> hi'), 6);
+wp_delete_post($pattern, true);
+// Through the summary's own first step: fields are read, a builder page with no text is unknown, and the daily
+// pass over every address keeps the count of a page that was not changed.
+$field_page = (int) wp_insert_post(array('post_title' => 'Esq Field Page', 'post_status' => 'publish', 'post_type' => 'page', 'post_content' => 'Two words'));
+$built_page = (int) wp_insert_post(array('post_title' => 'Esq Built Elsewhere', 'post_status' => 'publish', 'post_type' => 'page', 'post_content' => ''));
+update_post_meta($field_page, 'main_content_0_text', '<p>' . $field . '</p>');
+update_post_meta($field_page, '_main_content_0_text', 'field_0123456789abc and three more words');
+update_post_meta($field_page, 'rank_math_description', 'A description written for the search results only.');
+update_post_meta($built_page, '_bricks_page_content_2', array(array('id' => 'a', 'name' => 'image')));
+$lengths = function () use ($wpdb, $pages, $field_page, $built_page) {
+    return array_map(function ($w) {
+        return $w === null ? null : (int) $w;
+    }, $wpdb->get_col("SELECT words FROM {$pages} WHERE pid IN ({$field_page}, {$built_page}) ORDER BY pid"));
+};
+erics_site_quality_step_posts($wpdb, array('phase' => 'posts', 'cursor' => $field_page - 1, 'full' => false, 'num' => 1, 'posts' => 0));
+check('fields: a named field counts, a hidden one and a search plugin\'s do not; a builder page with no text is unknown', $lengths(), array(2 + 12, null));
+update_post_meta($field_page, 'main_content_1_text', 'Six more words, added without saving.');
+erics_site_quality_step_posts($wpdb, array('phase' => 'posts', 'cursor' => $field_page - 1, 'full' => true, 'num' => 2, 'posts' => 0));
+check('fields: the daily pass keeps the count of a page that was not changed', $lengths(), array(2 + 12, null));
+$wpdb->query("UPDATE {$pages} SET modified = NULL WHERE pid = {$field_page}");
+erics_site_quality_step_posts($wpdb, array('phase' => 'posts', 'cursor' => $field_page - 1, 'full' => false, 'num' => 3, 'posts' => 0));
+check('fields: a page whose date was forgotten is counted again', $lengths(), array(2 + 12 + 6, null));
+$wpdb->query("DELETE FROM {$pages} WHERE pid IN ({$field_page}, {$built_page})");
+wp_delete_post($field_page, true);
+wp_delete_post($built_page, true);
 check('folder of /2021/03/audit/', erics_site_quality_dir('/2021/03/audit/'), '/2021/03/');
 check('folder of /about/', erics_site_quality_dir('/about/'), '/');
 check('folder of /', erics_site_quality_dir('/'), '/');
@@ -140,7 +179,7 @@ $visit($key($few), 2, 1, 1, array(7 => 3), 1);                     // 3 visits: 
 $visit($key($short), 2, 1, 1, array(6 => 40), 30);                 // the short contact page, read fine
 $visit($key($few), 40, 1, 1, array(7 => 3));                       // 40 days ago: outside the period, and it makes the measuring older than the period
 // A second short page with three visits from Google: too few to score, and short, so it is called thin.
-$thin = (int) $wpdb->get_var("SELECT ID FROM {$wpdb->posts} WHERE post_status = 'publish' AND post_type = 'page' AND post_name = 'disclaimer'");
+$thin = (int) $wpdb->get_var("SELECT ID FROM {$wpdb->posts} WHERE post_status = 'publish' AND post_type = 'page' AND post_name = 'disclosure'");
 check('a second short page found', $thin > 0, true);
 $visit($key($thin), 2, 1, 1, array(7 => 3), 1);
 foreach (array($noGoogle, $fast, $barely, $good, $few, $short, $thin) as $id) {
@@ -229,6 +268,20 @@ check('score: visits that never reported a time do not make one', $score($lost),
 check('score: a page nobody visited has none', $wpdb->get_var("SELECT COUNT(*) FROM {$pages} WHERE visits = 0 AND score IS NOT NULL"), '0');
 check('verdict: a short page that people read is good; its length is not held against it', $verdict($key($short)), '2/0');
 check('verdict: a short page with too few visits to score is thin', array($verdict($key($thin)), $score($thin)), array('1/4', array(null, null)));
+// A page every site has, known by the last part of its address, is never called thin, in any of the five languages.
+$usual = $wpdb->get_row("SELECT words, signs & 32 AS thin FROM {$pages} WHERE kind = 'page' AND path LIKE '%/disclaimer/'", ARRAY_A);
+check('verdict: a short page every site has is not called thin', array((int) $usual['words'] > 0 && (int) $usual['words'] < 300, (int) $usual['thin']), array(true, 0));
+$names = erics_site_quality_short_by_nature();
+check('usual pages: the list has no name twice, and only small letters, digits, hyphens and underscores', array(count($names) === count(array_unique($names)), preg_grep('/^[a-z0-9_-]+$/', $names, PREG_GREP_INVERT)), array(true, array()));
+check('usual pages: one from each language is in it', array_values(array_intersect(array('contact-us', 'aviso-legal', 'mentions-legales', 'impressum', 'fale-conosco'), $names)), array('contact-us', 'aviso-legal', 'mentions-legales', 'impressum', 'fale-conosco'));
+check('usual pages: a page about the site is not in the list', array_values(array_intersect(array('about', 'about-us', 'blog', 'news', 'home', 'faq'), $names)), array());
+// A page the site's settings name is not called thin either, whatever its address; without the setting it is again.
+update_option('woocommerce_terms_page_id', $thin);
+$build();
+check('usual pages: a page named in the settings is not thin', array((int) $wpdb->get_var("SELECT signs & 32 FROM {$pages} WHERE pid = {$thin}"), in_array($thin, erics_site_quality_named_pages(), true)), array(0, true));
+delete_option('woocommerce_terms_page_id');
+$build();
+check('usual pages: without the setting it is thin again', (int) $wpdb->get_var("SELECT signs & 32 FROM {$pages} WHERE pid = {$thin}"), 32);
 check('verdict: nothing is called barely read any more', (int) $wpdb->get_var("SELECT COUNT(*) FROM {$pages} WHERE why = 3 OR gwhy = 3"), 0);
 $lo = $row($key($lost));
 check('arrived, never reported: counted as visits from Google, no time claimed', array((int) $lo['visits'], (int) $lo['google'], $lo['med'], $lo['quick']), array(12, 12, null, null));

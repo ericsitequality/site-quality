@@ -21,8 +21,11 @@ require_once __DIR__ . '/stats.php';
  * quick_share  so is a page with a score whose quick exits are this percent or more, whatever the score: a few
  *              long visits do not make up for most people leaving at once
  * good_score   a score of this or more is good; between the two a page is fair
- * thin_words   fewer words than this is thin. Only said of a page that has no score yet: once people have been
- *              timed on a page, what they did there is the verdict, whatever the page's length.
+ * thin_words   fewer words than this is thin. Only said of a post or a page, never of a product or another kind
+ *              of page, nor of the front page, a page the site's settings name, or a helper page every site
+ *              has such as contact or privacy (few words say nothing against those), and only while it has no
+ *              score yet: once people
+ *              have been timed on a page, what they did there is the verdict, whatever the page's length.
  * site_visits  timed visits the whole site needs in the chosen days before its score is shown
  * index_days   days after publishing before "Google keeps it out of its index" counts against a page
  * dead_days    a page must be older than this, with no click from Google in the last 12 months, to be called
@@ -62,7 +65,7 @@ function erics_site_quality_rules()
  *                            of quick_share percent or more. A quick exit is a visit that left within 15 seconds
  *                            without following a link: a visit that follows a link is a good visit however short,
  *                            so a page people pass through on their way, such as a front page, is not held to this
- * 32  Thin                   few words, on a page nobody has been timed on yet
+ * 32  Thin                   few words, on a post or page nobody has been timed on yet
  *
  * Signs that Google sends nobody. They say how well the page is found, not how good it is, so they never make
  * a page low quality:
@@ -150,22 +153,248 @@ function erics_site_quality_post_types()
 }
 
 /**
- * Words a reader sees in a piece of stored content: markup and shortcode tags do not count.
- *
- * Returns null when the count cannot be trusted: the stored text is short but the page is drawn by
- * shortcodes (page builders, quizzes, tables), so what the reader sees is not in the stored text.
+ * A stored piece of text as its words would be read: markup, shortcode tags and entities out. The end of a
+ * paragraph, a list item, a heading or a table cell also ends a word, so text stored on one line
+ * ("...end.</p><p>Next...") does not lose a word at every such place.
  */
-function erics_site_quality_words($content)
+function erics_site_quality_plain($text)
+{
+    $text = preg_replace('/\[\/?[A-Za-z][^\[\]]*\]/', ' ', (string) $text);
+    $text = preg_replace('/<\/?(?:p|div|br|li|ul|ol|h[1-6]|table|tr|td|th|section|article|blockquote|figure|figcaption|dt|dd|hr)\b/i', ' $0', $text);
+    return trim(html_entity_decode(wp_strip_all_tags($text), ENT_QUOTES, 'UTF-8'));
+}
+
+/**
+ * The pieces of text inside a stored field, added to $out: the value itself, or the text values inside it when
+ * the field holds a list (serialized or JSON, the way page builders and field plugins keep theirs). Styling,
+ * code and addresses are left out by the name they are kept under.
+ */
+function erics_site_quality_texts($value, array &$out, $depth = 0)
+{
+    if ($depth > 30 || count($out) >= 4000) {
+        return;
+    }
+    if (is_array($value) || is_object($value)) {
+        foreach ((array) $value as $key => $inner) {
+            if (is_string($key) && preg_match('/css|style|script|class|font|url|link|href|src|selector|color/i', $key)) {
+                continue;
+            }
+            erics_site_quality_texts($inner, $out, $depth + 1);
+        }
+        return;
+    }
+    if (!is_string($value) || strlen($value) < 12) {
+        return;
+    }
+    $first = $value[0];
+    if (($first === 'a' || $first === 'O') && is_serialized($value)) {
+        $data = @unserialize(trim($value), array('allowed_classes' => false));
+        if (is_array($data) || is_object($data)) {
+            erics_site_quality_texts($data, $out, $depth + 1);
+        }
+        return;
+    }
+    if ($first === '{' || $first === '[') {
+        $data = json_decode($value, true);
+        if (is_array($data)) {
+            erics_site_quality_texts($data, $out, $depth + 1);
+            return;
+        }
+        if ($first === '{') {
+            return;
+        }
+    }
+    $out[] = $value;
+}
+
+/** The text of the saved patterns a page's blocks point to (`wp:block` with a ref): it is kept in a post of its own. */
+function erics_site_quality_patterns($content)
+{
+    $texts = array();
+    if (strpos((string) $content, '<!-- wp:block ') !== false
+        && preg_match_all('/<!--\s+wp:block\s+\{[^}]*"ref":\s*(\d+)[^}]*\}\s+\/-->/', (string) $content, $found)) {
+        foreach (array_slice(array_unique($found[1]), 0, 20) as $ref) {
+            $pattern = get_post((int) $ref);
+            if ($pattern && $pattern->post_type === 'wp_block' && $pattern->post_status === 'publish') {
+                $texts[] = (string) $pattern->post_content;
+            }
+        }
+    }
+    return $texts;
+}
+
+/**
+ * Words a reader sees in what is stored for a page: its main text, and the other text kept for it. $more is
+ * that other text as stored: a product's short description, custom fields, a page builder's own field (see
+ * erics_site_quality_stored_texts()). Saved patterns the main text points to are read here. Markup and shortcode
+ * tags do not count. A piece only counts when it reads as text (four words or more, not code), and a piece that
+ * says what is already counted is not counted twice: many plugins keep a copy of the same text.
+ *
+ * What a page shows from somewhere else (other products, the theme's own wording) is not in the count.
+ *
+ * Returns null when the count cannot be trusted: it is short, and the page is drawn by shortcodes, by blocks
+ * that code fills in, or by a page builder ($builder) whose field gave too little text.
+ */
+function erics_site_quality_words($content, array $more = array(), $builder = false)
 {
     $content = (string) $content;
-    $text = preg_replace('/\[\/?[A-Za-z][^\[\]]*\]/', ' ', $content);
-    $text = html_entity_decode(wp_strip_all_tags($text), ENT_QUOTES, 'UTF-8');
-    $words = count(preg_split('/\s+/u', trim($text), -1, PREG_SPLIT_NO_EMPTY) ?: array());
-    if ($words < erics_site_quality_rules()['thin_words']
-        && preg_match('/\[(?!\/?(?:caption|gallery|embed|audio|video|playlist)\b)[A-Za-z][^\[\]]*\]/', $content)) {
+    $plain = erics_site_quality_plain($content);
+    $words = count(preg_split('/\s+/u', $plain, -1, PREG_SPLIT_NO_EMPTY) ?: array());
+    $more = array_merge($more, erics_site_quality_patterns($content));
+    if ($more) {
+        $lower = function ($text) {
+            return function_exists('mb_strtolower') ? mb_strtolower($text, 'UTF-8') : strtolower($text);
+        };
+        $seen = ' ' . $lower((string) preg_replace('/\s+/u', ' ', $plain)) . ' ';
+        $pieces = array();
+        foreach ($more as $value) {
+            erics_site_quality_texts($value, $pieces);
+        }
+        foreach ($pieces as $piece) {
+            $text = (string) preg_replace('/\s+/u', ' ', erics_site_quality_plain($piece));
+            $tokens = explode(' ', $text);
+            // Reads as text: four or more of its parts are plain words (letters, with punctuation around them at
+            // most), and it is not code. An address, a date, a size or a setting's name is none of that.
+            if (count(preg_grep('/^[(\[“‘"\']*\p{L}[\p{L}\'’-]*[.,;:!?)\]”’"\'…]*$/u', $tokens)) < 4
+                || preg_match('/[{}]|;\s*[a-z-]+\s*:/i', $text)) {
+                continue;
+            }
+            $key = $lower($text);
+            if (strpos($seen, $key) !== false) {
+                continue;
+            }
+            $seen .= $key . ' ';
+            $words += count($tokens);
+        }
+    }
+    if ($words >= erics_site_quality_rules()['thin_words']) {
+        return $words;
+    }
+    if ($builder) {
+        return null;
+    }
+    if (preg_match('/\[(?!\/?(?:caption|gallery|embed|audio|video|playlist)\b)[A-Za-z][^\[\]]*\]/', $content)) {
+        return null;
+    }
+    // A block written as one closed comment has no text of its own in the stored content: code draws it. A saved
+    // pattern is the exception, its text was read above.
+    if (preg_match('/<!--\s+wp:(?!block\s)[a-z][a-z0-9\/-]*\s+(?:\{(?:(?!-->).)*\}\s+)?\/-->/s', $content)) {
         return null;
     }
     return $words;
+}
+
+/**
+ * The other text kept for these pages, read from their fields: every field a person named (no leading
+ * underscore) that holds a few words or more, and the fields in which page builders keep a page outside its
+ * main text. Fifty pages a query, and a value over a million characters is not read, so memory stays flat.
+ * Fields of search-engine plugins describe the page to Google and are not on it.
+ *
+ * @return array page id => array('more' => stored values, 'builder' => whether a page builder keeps the page)
+ */
+function erics_site_quality_stored_texts($wpdb, array $ids)
+{
+    $ids = array_values(array_filter(array_map('intval', $ids)));
+    $builders = array(
+        '_elementor_data', '_bricks_page_content_2', 'ct_builder_shortcodes', 'ct_builder_json', '_ct_builder_json',
+        '_breakdance_data', '_fl_builder_data', 'brizy', 'panels_data', '_themify_builder_settings_json',
+        'tve_updated_post', '_cornerstone_data', 'vcv-pageContent', '_zionbuilder_page_elements', '_seedprod_page',
+    );
+    $in = "'" . implode("','", array_map('esc_sql', $builders)) . "'";
+    $out = array();
+    foreach (array_chunk($ids, 50) as $part) {
+        $rows = $wpdb->get_results(
+            "SELECT post_id, meta_key, IF(CHAR_LENGTH(meta_value) > 1000000, '', meta_value) AS v FROM {$wpdb->postmeta}"
+            . ' WHERE post_id IN (' . implode(',', $part) . ')'
+            . " AND ((meta_key IN ({$in}) AND meta_value NOT IN ('', '[]', '0'))"
+            . " OR (meta_key NOT LIKE '\\\\_%' AND meta_key NOT LIKE 'rank\\\\_math\\\\_%' AND meta_value LIKE '% % % %'))",
+            ARRAY_A
+        );
+        foreach ((array) $rows as $row) {
+            $id = (int) $row['post_id'];
+            if (!isset($out[$id])) {
+                $out[$id] = array('more' => array(), 'builder' => false);
+            }
+            if (in_array($row['meta_key'], $builders, true)) {
+                $out[$id]['builder'] = true;
+            }
+            if ((string) $row['v'] !== '') {
+                $out[$id]['more'][] = (string) $row['v'];
+            }
+        }
+    }
+    return $out;
+}
+
+/**
+ * Helper pages every site has and that are short by nature: contact, account, shop, legal and the like. Few
+ * words say nothing against them, so they are never called thin. They are known by the last part of their
+ * address, in English, Spanish, French, German and Portuguese. The list is rough on purpose: it names the usual
+ * addresses, matched whole and never in part, and any other page can still be thin. A page about the site or
+ * its people is not in it: a nearly empty one is worth noticing.
+ */
+function erics_site_quality_short_by_nature()
+{
+    return array(
+        // contact and help
+        'contact', 'contact-us', 'contactus', 'get-in-touch', 'support', 'help', 'quote', 'request-a-quote', 'book-a-call',
+        'schedule', 'demo', 'contacto', 'contactanos', 'contactenos', 'contactar', 'soporte', 'ayuda', 'contactez-nous',
+        'nous-contacter', 'aide', 'kontakt', 'kontaktformular', 'kontaktieren', 'hilfe', 'contato', 'contactos',
+        'fale-conosco', 'contacte-nos', 'suporte', 'ajuda',
+        // signing in and accounts
+        'login', 'log-in', 'signin', 'sign-in', 'logout', 'log-out', 'register', 'registration', 'signup', 'sign-up',
+        'account', 'my-account', 'profile', 'dashboard', 'members', 'lost-password', 'reset-password', 'forgot-password',
+        'unsubscribe', 'iniciar-sesion', 'acceder', 'registro', 'registrarse', 'mi-cuenta', 'cuenta', 'perfil', 'connexion',
+        'se-connecter', 'inscription', 'mon-compte', 'compte', 'profil', 'anmelden', 'einloggen', 'registrieren',
+        'registrierung', 'mein-konto', 'konto', 'entrar', 'cadastro', 'cadastrar', 'registo', 'minha-conta', 'conta',
+        // shop, prices and what follows an order
+        'shop', 'store', 'cart', 'basket', 'checkout', 'orders', 'order-received', 'order-tracking', 'track-order',
+        'wishlist', 'thank-you', 'thanks', 'confirmation', 'confirmed', 'success', 'welcome', 'download', 'downloads',
+        'pricing', 'plans', 'tienda', 'carrito', 'cesta', 'finalizar-compra', 'pago', 'pedidos', 'gracias', 'confirmacion',
+        'precios', 'planes', 'boutique', 'panier', 'commande', 'commander', 'paiement', 'merci', 'tarifs', 'prix',
+        'warenkorb', 'kasse', 'bestellung', 'danke', 'bestaetigung', 'preise', 'loja', 'carrinho', 'obrigado', 'precos',
+        'planos',
+        // privacy, terms and legal notices
+        'privacy', 'privacy-policy', 'privacy-notice', 'cookies', 'cookie-policy', 'cookies-policy', 'terms',
+        'terms-of-service', 'terms-of-use', 'terms-and-conditions', 'terms-conditions', 'tos', 'legal', 'legal-notice',
+        'disclaimer', 'imprint', 'accessibility', 'dmca', 'politica-de-privacidad', 'privacidad', 'aviso-de-privacidad',
+        'politica-de-cookies', 'terminos-y-condiciones', 'terminos', 'terminos-de-uso', 'condiciones-de-uso',
+        'condiciones-generales', 'aviso-legal', 'politique-de-confidentialite', 'confidentialite', 'politique-de-cookies',
+        'conditions', 'conditions-generales', 'conditions-generales-de-vente', 'conditions-generales-d-utilisation',
+        'conditions-d-utilisation', 'cgv', 'cgu', 'mentions-legales', 'datenschutz', 'datenschutzerklaerung',
+        'datenschutzerklarung', 'cookie-richtlinie', 'agb', 'nutzungsbedingungen', 'allgemeine-geschaeftsbedingungen',
+        'allgemeine-geschaftsbedingungen', 'impressum', 'haftungsausschluss', 'politica-de-privacidade', 'privacidade',
+        'termos-e-condicoes', 'termos-de-uso', 'termos-de-servico', 'termos',
+        // refunds, returns and delivery
+        'refund-policy', 'refunds', 'returns', 'return-policy', 'returns-and-refunds', 'refund_returns', 'shipping',
+        'shipping-policy', 'delivery', 'politica-de-devoluciones', 'devoluciones', 'envios', 'politica-de-envios',
+        'politique-de-retour', 'politique-de-remboursement', 'retours', 'livraison', 'widerruf', 'widerrufsrecht',
+        'widerrufsbelehrung', 'versand', 'versandkosten', 'rueckgabe', 'ruckgabe', 'politica-de-reembolso',
+        'trocas-e-devolucoes', 'devolucoes', 'politica-de-envio', 'envio',
+        // finding one's way
+        'search', 'sitemap', 'site-map', 'subscribe', 'newsletter', 'buscar', 'busqueda', 'mapa-del-sitio', 'recherche',
+        'plan-du-site', 'suche', 'pesquisa', 'busca', 'mapa-do-site',
+    );
+}
+
+/**
+ * The pages WordPress and WooCommerce themselves know as the front page, the page that lists the posts, the
+ * privacy page and the shop's own pages: the site's settings name them, so this works in every language.
+ */
+function erics_site_quality_named_pages()
+{
+    $ids = array();
+    foreach (array(
+        'page_on_front', 'page_for_posts', 'wp_page_for_privacy_policy', 'woocommerce_shop_page_id',
+        'woocommerce_cart_page_id', 'woocommerce_checkout_page_id', 'woocommerce_myaccount_page_id',
+        'woocommerce_terms_page_id', 'woocommerce_refund_returns_page_id',
+    ) as $setting) {
+        $id = (int) get_option($setting);
+        if ($id > 0) {
+            $ids[] = $id;
+        }
+    }
+    return array_values(array_unique($ids));
 }
 
 /** The site's address up to its domain, "https://example.com". Stored addresses start right after it, also when WordPress lives in a folder. */
@@ -462,11 +691,13 @@ function erics_site_quality_step_posts($wpdb, array $state)
 
     $ids = array_map('intval', array_column($rows, 'ID'));
     $known = array();
+    $counted = array();
     foreach ((array) $wpdb->get_results(
-        "SELECT pid, modified FROM {$pages} WHERE pid IN (" . implode(',', $ids) . ')',
+        "SELECT pid, modified, words FROM {$pages} WHERE pid IN (" . implode(',', $ids) . ')',
         ARRAY_A
     ) as $row) {
         $known[(int) $row['pid']] = (string) $row['modified'];
+        $counted[(int) $row['pid']] = $row['words'] === null ? null : (int) $row['words'];
     }
 
     $changed = array();
@@ -479,6 +710,31 @@ function erics_site_quality_step_posts($wpdb, array $state)
 
     if ($changed) {
         _prime_post_caches(array_keys($changed), true, false);
+        // The length of each page is counted when the page is new or was changed since it was last counted; on the
+        // daily pass over every address an unchanged page keeps its count, so its fields are not read again.
+        $fresh = array();
+        foreach ($changed as $id => $row) {
+            if (!isset($known[$id]) || $known[$id] !== (string) $row['post_modified_gmt']) {
+                $fresh[] = $id;
+            }
+        }
+        $stored = erics_site_quality_stored_texts($wpdb, $fresh);
+        $lengths = array();
+        foreach ($changed as $id => $row) {
+            if (!in_array($id, $fresh, true)) {
+                $lengths[$id] = $counted[$id] ?? null;
+                continue;
+            }
+            $post = get_post($id);
+            if ($post) {
+                $more = $stored[$id]['more'] ?? array();
+                // A product's short description is on its page, beside the price.
+                if ((string) $row['post_type'] === 'product' && (string) $post->post_excerpt !== '') {
+                    array_unshift($more, (string) $post->post_excerpt);
+                }
+                $lengths[$id] = erics_site_quality_words($post->post_content, $more, !empty($stored[$id]['builder']));
+            }
+        }
         $values = array();
         foreach ($changed as $id => $row) {
             $post = get_post($id);
@@ -490,7 +746,7 @@ function erics_site_quality_step_posts($wpdb, array $state)
                 $path = '/';
             }
             $path = substr($path, 0, 512);
-            $words = erics_site_quality_words($post->post_content);
+            $words = $lengths[$id] ?? null;
             $values[] = $wpdb->prepare(
                 '(UNHEX(%s), %d, %s, %s, %s, %s, ' . ($words === null ? 'NULL' : (int) $words) . ', %s, %d)',
                 md5('p:' . $id),
@@ -1047,13 +1303,19 @@ function erics_site_quality_step_finish($wpdb, array $state)
     $out = "({$linked} = 1 AND idx = 2)";
     $placed = '(pos IS NOT NULL AND pos > 0 AND pos <= ' . ((int) $rules['good_place'] * 10) . ')';
     $dead = "({$year} = 1 AND yclicks = 0 AND NOT {$out} AND (pub IS NULL OR pub < '{$aged}'))";
-    $signs = function ($score, $quick) use ($out, $placed, $dead, $year, $low, $good, $week, $rules) {
+    // Thin is not said of the site's front page, of a page the site's settings name (the page of posts, the privacy
+    // page, the shop's pages), nor of a helper page every site has (see erics_site_quality_short_by_nature()).
+    $front = rtrim((string) wp_parse_url(home_url('/'), PHP_URL_PATH), '/') . '/';
+    $named = erics_site_quality_named_pages();
+    $usual = "(kind = 'page' AND (path = '" . esc_sql($front) . "'" . ($named ? ' OR pid IN (' . implode(',', $named) . ')' : '') . " OR LOWER(SUBSTRING_INDEX(TRIM(TRAILING '/' FROM path), '/', -1)) IN ('"
+        . implode("','", array_map('esc_sql', erics_site_quality_short_by_nature())) . "')))";
+    $signs = function ($score, $quick) use ($out, $placed, $dead, $year, $low, $good, $week, $rules, $usual) {
         return "(IF({$out} AND (pub IS NULL OR pub < '{$week}') AND NOT ({$score} IS NOT NULL AND {$score} >= {$good}), 1, 0)
             + IF({$score} IS NOT NULL AND ({$score} < {$low} OR COALESCE({$quick}, 0) >= " . (int) $rules['quick_share'] . "), 2, 0)
             + IF({$dead} AND NOT {$placed}, 4, 0)
             + IF({$dead} AND yimpr = 0, 8, 0)
             + IF({$year} = 1 AND rclicks = 0 AND yclicks >= " . (int) $rules['lost_clicks'] . " AND NOT {$out} AND NOT {$placed}, 16, 0)
-            + IF({$score} IS NULL AND words IS NOT NULL AND words < " . (int) $rules['thin_words'] . ", 32, 0))";
+            + IF({$score} IS NULL AND kind IN ('post', 'page') AND NOT {$usual} AND words IS NOT NULL AND words < " . (int) $rules['thin_words'] . ", 32, 0))";
     };
     $wpdb->query("UPDATE {$pages} SET signs = " . $signs('score', 'quick') . ', gsigns = ' . $signs('gscore', 'gquick'));
     // The level: 1 low (a sign of low quality: bits 1, 2, 32), 2 good, 3 fair; while the page has no score, 4 when

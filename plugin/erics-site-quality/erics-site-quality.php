@@ -5,7 +5,7 @@
  * Author: Eric Lancheres
  * Author URI: https://ericsitequality.com/
  * Description: Measures how long real people stay on each page. No cookies, no visitor IDs.
- * Version: 0.17.10
+ * Version: 0.17.11
  * Requires at least: 6.0
  * Requires PHP: 7.4
  * License: GPLv2 or later
@@ -18,7 +18,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('ERICS_SITE_QUALITY_VERSION', '0.17.10');
+define('ERICS_SITE_QUALITY_VERSION', '0.17.11');
 define('ERICS_SITE_QUALITY_FILE', __FILE__);
 
 require_once __DIR__ . '/inc/schema.php';
@@ -61,6 +61,16 @@ function erics_site_quality_install()
             $build['full_at'] = 0;
             $build['shown'] = '';
             $build['site_to'] = '';
+            update_option('erics_site_quality_build', $build, false);
+        }
+    }
+    // An update from a version before 0.17.11: the length of every page is counted again at the next summary, now
+    // from everything stored for the page. Forgetting when each page was last changed is what asks for it.
+    if ($had !== '' && version_compare($had, '0.14.0', '>=') && version_compare($had, '0.17.11', '<')) {
+        $wpdb->query('UPDATE ' . erics_site_quality_pages_table($wpdb) . ' SET modified = NULL');
+        $build = get_option('erics_site_quality_build', array());
+        if (is_array($build)) {
+            $build['built'] = 0;
             update_option('erics_site_quality_build', $build, false);
         }
     }
