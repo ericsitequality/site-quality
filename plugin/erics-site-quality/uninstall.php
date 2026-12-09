@@ -55,6 +55,7 @@ delete_option('erics_site_quality_mode');
 delete_option('erics_site_quality_key');
 delete_option('erics_site_quality_cleared');
 $wpdb->query("DROP TABLE IF EXISTS {$wpdb->prefix}esq_out");
+$wpdb->query("DROP TABLE IF EXISTS {$wpdb->prefix}esq_plan");
 delete_option('erics_site_quality_out');
 delete_option('erics_site_quality_levels');
 // What "Manage page" noted on pages: the redirects end and this plugin's own noindex tag goes. Pages set to

@@ -73,6 +73,10 @@ function erics_site_quality_rules()
  *  8  Never shown by Google  the same, and Google did not show it in its results once in those 12 months
  * 16  Lost its Google visits clicks in the 9 months before, none in the last 3
  *
+ * The clicks are Search Console's, which counts its web results only and runs days behind. So a visit this site
+ * timed itself as coming from Google overrules them: none of the three is noted on a page that had such a visit
+ * in the same months (12 for signs 4 and 8, the last 3 for sign 16).
+ *
  * Signs 4 and 16 are not noted on a page Google places at good_place or better: there the missing clicks are
  * about the title or one more push. A page people read well (a score of good_score or more) is good whatever
  * Google does with it: a sales page kept out of the index on purpose is one. It still carries signs 4, 8 and
@@ -623,6 +627,7 @@ function erics_site_quality_reset($wpdb)
     }
     $wpdb->query("DELETE FROM {$wpdb->prefix}esq_search");
     $wpdb->query("DELETE FROM {$wpdb->prefix}esq_out");
+    $wpdb->query("DELETE FROM {$wpdb->prefix}esq_plan");
     foreach (array('period', 'range', 'welcomed', 'search', 'out', 'menu') as $name) {
         delete_option('erics_site_quality_' . $name);
     }
@@ -1302,19 +1307,26 @@ function erics_site_quality_step_finish($wpdb, array $state)
     $aged = gmdate('Y-m-d', time() - (int) $rules['dead_days'] * DAY_IN_SECONDS);
     $out = "({$linked} = 1 AND idx = 2)";
     $placed = '(pos IS NOT NULL AND pos > 0 AND pos <= ' . ((int) $rules['good_place'] * 10) . ')';
-    $dead = "({$year} = 1 AND yclicks = 0 AND NOT {$out} AND (pub IS NULL OR pub < '{$aged}'))";
+    // A person this site timed as coming from Google, in the months the signs speak of. The three days on top are
+    // the ones Search Console has not counted yet.
+    $came = function ($days) use ($daily, $pages) {
+        return "EXISTS (SELECT 1 FROM {$daily} g WHERE g.uh = {$pages}.uh AND g.day >= '" . gmdate('Y-m-d', time() - ($days + 3) * DAY_IN_SECONDS)
+            . "' AND g.src = 1 AND g.bin IN (1, 2) AND g.n > 0)";
+    };
+    $dead = "({$year} = 1 AND yclicks = 0 AND NOT {$out} AND (pub IS NULL OR pub < '{$aged}') AND NOT " . $came(365) . ')';
+    $kept = 'NOT ' . $came(90);
     // Thin is not said of the site's front page, of a page the site's settings name (the page of posts, the privacy
     // page, the shop's pages), nor of a helper page every site has (see erics_site_quality_short_by_nature()).
     $front = rtrim((string) wp_parse_url(home_url('/'), PHP_URL_PATH), '/') . '/';
     $named = erics_site_quality_named_pages();
     $usual = "(kind = 'page' AND (path = '" . esc_sql($front) . "'" . ($named ? ' OR pid IN (' . implode(',', $named) . ')' : '') . " OR LOWER(SUBSTRING_INDEX(TRIM(TRAILING '/' FROM path), '/', -1)) IN ('"
         . implode("','", array_map('esc_sql', erics_site_quality_short_by_nature())) . "')))";
-    $signs = function ($score, $quick) use ($out, $placed, $dead, $year, $low, $good, $week, $rules, $usual) {
+    $signs = function ($score, $quick) use ($out, $placed, $dead, $kept, $year, $low, $good, $week, $rules, $usual) {
         return "(IF({$out} AND (pub IS NULL OR pub < '{$week}') AND NOT ({$score} IS NOT NULL AND {$score} >= {$good}), 1, 0)
             + IF({$score} IS NOT NULL AND ({$score} < {$low} OR COALESCE({$quick}, 0) >= " . (int) $rules['quick_share'] . "), 2, 0)
             + IF({$dead} AND NOT {$placed}, 4, 0)
             + IF({$dead} AND yimpr = 0, 8, 0)
-            + IF({$year} = 1 AND rclicks = 0 AND yclicks >= " . (int) $rules['lost_clicks'] . " AND NOT {$out} AND NOT {$placed}, 16, 0)
+            + IF({$year} = 1 AND rclicks = 0 AND yclicks >= " . (int) $rules['lost_clicks'] . " AND NOT {$out} AND NOT {$placed} AND {$kept}, 16, 0)
             + IF({$score} IS NULL AND kind IN ('post', 'page') AND NOT {$usual} AND words IS NOT NULL AND words < " . (int) $rules['thin_words'] . ", 32, 0))";
     };
     $wpdb->query("UPDATE {$pages} SET signs = " . $signs('score', 'quick') . ', gsigns = ' . $signs('gscore', 'gquick'));

@@ -12,6 +12,7 @@ if (!defined('ABSPATH')) {
 }
 
 require_once __DIR__ . '/pages.php';
+require_once __DIR__ . '/plan.php';
 
 /**
  * The summary as the screen takes it: one short row per address, 5,000 at a time in the order of their keys.
@@ -28,6 +29,8 @@ require_once __DIR__ . '/pages.php';
  * Google's clicks of the last 3 months and of the last 12, its impressions of the 12, its average place times ten,
  * and the day Google last read the page. A page the person excluded carries one more value after those, 1.
  * Values that are not there at the end of a row are left off, so a site without Search Console sends none of them.
+ * A page with a plan carries every value (0 where it is not excluded) and five more: the plan, the note, the day
+ * it was marked done, and the score it had then, from all visits and from Google's (see inc/plan.php).
  *
  * $after  the key of the last row already taken, '' to start; set to the last key of this part
  */
@@ -35,10 +38,12 @@ function erics_site_quality_data_part($wpdb, &$after)
 {
     $pages = erics_site_quality_pages_table($wpdb);
     $rows = $wpdb->get_results($wpdb->prepare(
-        "SELECT HEX(p.uh), path, cls, why, google, visits, med, words, quick, fin, DATE_FORMAT(pub, '%%Y%%m%%d'), idx, impr, clicks, cov, signs, det,
-                pid, gcls, gwhy, gmed, gquick, gfin, gsigns, gdet, score, went, gscore, gwent,
-                DATE_FORMAT(modified, '%%Y%%m%%d'), rclicks, yclicks, yimpr, pos, DATE_FORMAT(crawled, '%%Y%%m%%d'), o.uh IS NOT NULL
-         FROM {$pages} p LEFT JOIN {$wpdb->prefix}esq_out o ON o.uh = p.uh WHERE p.uh > UNHEX(%s) ORDER BY p.uh ASC LIMIT 5000",
+        "SELECT HEX(p.uh), p.path, cls, why, google, visits, med, words, quick, fin, DATE_FORMAT(pub, '%%Y%%m%%d'), idx, impr, clicks, cov, signs, det,
+                p.pid, gcls, gwhy, gmed, gquick, gfin, gsigns, gdet, score, went, gscore, gwent,
+                DATE_FORMAT(modified, '%%Y%%m%%d'), rclicks, yclicks, yimpr, pos, DATE_FORMAT(crawled, '%%Y%%m%%d'), o.uh IS NOT NULL,
+                pl.plan, pl.note, pl.done, pl.was, pl.gwas
+         FROM {$pages} p LEFT JOIN {$wpdb->prefix}esq_out o ON o.uh = p.uh LEFT JOIN {$wpdb->prefix}esq_plan pl ON pl.uh = p.uh
+         WHERE p.uh > UNHEX(%s) ORDER BY p.uh ASC LIMIT 5000",
         (string) $after
     ), ARRAY_N);
     $out = array();
@@ -62,7 +67,12 @@ function erics_site_quality_data_part($wpdb, &$after)
         for ($i = 29; $i <= 34; $i++) {
             $one[] = $row[$i] === null ? null : (int) $row[$i];
         }
-        if ((int) $row[35] === 1) {
+        if ($row[36] !== null) {
+            $one[] = (int) $row[35];
+            foreach (erics_site_quality_plan_values($row[36], $row[37], $row[38], $row[39], $row[40]) as $value) {
+                $one[] = $value;
+            }
+        } elseif ((int) $row[35] === 1) {
             $one[] = 1;
         } else {
             while (count($one) > 28 && end($one) === null) {
@@ -113,6 +123,8 @@ function erics_site_quality_data_about($wpdb)
         'changed'    => function_exists('erics_site_quality_changed') && function_exists('get_post') ? erics_site_quality_changed($wpdb) : array(),
         // The pages that carry noindex through the SEO plugin's own switch, not given here: the menu offers to remove it.
         'noindex'    => function_exists('erics_site_quality_noindex_elsewhere') ? erics_site_quality_noindex_elsewhere($wpdb, erics_site_quality_noindex_kind()) : array(),
+        // The plans of pages that are no longer in the summary, for the "Planned" tab.
+        'plans'      => erics_site_quality_plans_apart($wpdb),
     );
 }
 

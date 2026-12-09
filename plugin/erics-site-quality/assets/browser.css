@@ -577,7 +577,7 @@
 #esq .esq-sure footer button.go, #esq .esq-sure footer button.go:hover { background: #ee3f5f; box-shadow: none; color: #fff; }
 #esq .esq-sure footer button.go:disabled { opacity: .4; cursor: default; }
 /* The score keeps a little air before the tinted columns that follow it. */
-#esq .esq-gh button[data-sort="score"], #esq .esq-row > .sc { padding-left: 7px; }
+#esq .esq-gh button[data-sort="score"], #esq .esq-gh button[data-sort="before"], #esq .esq-row > .sc { padding-left: 7px; }
 
 /* Two scores, one on top of the other: the site score from the pages, User Experience from the visits.
    Each is a ring with its name and its level beside it, and one small picture in place of words: the pages as a
@@ -666,3 +666,4 @@
 #esq .esq-goto .list button:hover { background: #f5f8fe; }
 #esq .esq-goto .list button.on { background: #eef3ff; box-shadow: inset 0 0 0 1px #c9d8fb; }
 #esq .esq-goto footer button.go, #esq .esq-goto footer button.go:hover { background: #4f78e0; }
+#esq .esq-note footer button.go, #esq .esq-note footer button.go:hover { background: #4f78e0; }

@@ -17,20 +17,34 @@
   // Places 14 and 22 hold every sign
   // noted on the page, one bit each (SIGN below), from all visits and from Google's. The level (CLS,
   // GCLS) is 0 not enough visits, 1 low, 2 good, 3 fair, 4 no score yet and no visits from Google.
+  // Places 35 to 39 hold the page's plan, for a page that has one (the server sends them only then): what the
+  // person plans to do with it (PLANS below), their note, the day the plan was marked done (20261112), and the
+  // score the page had that day, from all visits and from Google's. PWORD is the plan in words, added here.
   var PATH = 0, CLS = 1, WHY = 2, GOOGLE = 3, VISITS = 4, MED = 5, WORDS = 6, QUICK = 7, END = 8, PUB = 9,
     IDX = 10, IMPR = 11, CLICKS = 12, COV = 13, SIGNS = 14, DET = 15, PID = 16,
     GCLS = 17, GWHY = 18, GMED = 19, GQUICK = 20, GEND = 21, GSIGNS = 22, GDET = 23,
     SCORE = 24, WENT = 25, GSCORE = 26, GWENT = 27, MOD = 28, RC = 29, YC = 30, YI = 31, POS = 32, READ = 33,
-    EXCLUDED = 34, RANK = 35, DIR = 36;
+    EXCLUDED = 34, PLAN = 35, NOTE = 36, PDONE = 37, WAS = 38, GWAS = 39, PWORD = 40, RANK = 41, DIR = 42;
   // The row value behind each column that can be sorted.
   var SORT = {
     address: PATH, quality: CLS, reason: WHY, google: GOOGLE, visits: VISITS, time: MED, quick: QUICK,
-    end: END, words: WORDS, published: PUB, indexed: IDX, impressions: IMPR, clicks: CLICKS, score: SCORE, went: WENT
+    end: END, words: WORDS, published: PUB, indexed: IDX, impressions: IMPR, clicks: CLICKS, score: SCORE, went: WENT,
+    plan: PLAN, done: PDONE, before: WAS
   };
   // The same columns when the figures are those of Google's visitors.
-  var GSORT = { quality: GCLS, reason: GWHY, time: GMED, quick: GQUICK, end: GEND, score: GSCORE, went: GWENT };
-  var ALL = { CLS: CLS, WHY: WHY, SIGNS: SIGNS, MED: MED, QUICK: QUICK, END: END, DET: DET, SCORE: SCORE, WENT: WENT };
-  var FROM_GOOGLE = { CLS: GCLS, WHY: GWHY, SIGNS: GSIGNS, MED: GMED, QUICK: GQUICK, END: GEND, DET: GDET, SCORE: GSCORE, WENT: GWENT };
+  var GSORT = { quality: GCLS, reason: GWHY, time: GMED, quick: GQUICK, end: GEND, score: GSCORE, went: GWENT, before: GWAS };
+  var ALL = { CLS: CLS, WHY: WHY, SIGNS: SIGNS, MED: MED, QUICK: QUICK, END: END, DET: DET, SCORE: SCORE, WENT: WENT, WAS: WAS };
+  var FROM_GOOGLE = { CLS: GCLS, WHY: GWHY, SIGNS: GSIGNS, MED: GMED, QUICK: GQUICK, END: GEND, DET: GDET, SCORE: GSCORE, WENT: GWENT, WAS: GWAS };
+  // What a person can plan to do with a page, by the number kept for each. 6: the page has a note and no plan.
+  var PLANS = { 1: 'Update', 2: 'Merge', 3: 'Redirect', 4: 'Remove', 5: 'Keep', 6: 'Note' };
+  // Writes a plan into a row: [plan, note, the day it was marked done, the score then, Google's score then], or
+  // null for a page that has none.
+  function plan(r, p) {
+    r[PLAN] = p ? p[0] : null; r[NOTE] = p && p[1] ? p[1] : null; r[PDONE] = p && p[2] ? p[2] : null;
+    r[WAS] = p && p[3] != null ? p[3] : null; r[GWAS] = p && p[4] != null ? p[4] : null;
+    r[PWORD] = p ? PLANS[p[0]] || null : null;
+    return r;
+  }
   // The levels from worst to best, for sorting on quality: low, fair, good. A page with no level yet is not the
   // worst page: it goes last whichever way the list is sorted.
   var LEVEL = [9, 1, 3, 2, 8];
@@ -68,8 +82,9 @@
   function prepare(rows) {
     rows.sort(function (a, b) { return a[PATH] < b[PATH] ? -1 : a[PATH] > b[PATH] ? 1 : 0; });
     for (var i = 0; i < rows.length; i++) {
-      for (var k = rows[i].length; k < EXCLUDED; k++) rows[i][k] = null;
+      for (var k = rows[i].length; k < RANK; k++) rows[i][k] = null;
       rows[i][EXCLUDED] = rows[i][EXCLUDED] ? 1 : 0;
+      plan(rows[i], rows[i][PLAN] ? [rows[i][PLAN], rows[i][NOTE], rows[i][PDONE], rows[i][WAS], rows[i][GWAS]] : null);
       rows[i][RANK] = i;
       rows[i][DIR] = dir(rows[i][PATH]);
     }
@@ -179,7 +194,8 @@
   //
   // A figure that can carry a condition: its name, the kind of value (n a number, t a time, p a percent, d a day,
   // x Google's place, kept times ten, s words to look for), where it sits in a row, where it sits for Google's
-  // visitors when that differs, and whether it is one of Search Console's (shown only with it connected).
+  // visitors when that differs, whether it is one of Search Console's (shown only with it connected), and whether
+  // it is part of a page's plan (shown only once a page has one).
   // A page's title is not in its row: the screen fetches the titles once, the first time one is asked about, and
   // hands them to matcher() by the post's number.
   var FIGURE = {
@@ -190,10 +206,12 @@
     words: ['Words', 'n', WORDS], published: ['Published', 'd', PUB], changed: ['Last changed', 'd', MOD],
     clicks3: ['Clicks, last 3 months', 'n', RC, null, 1], clicks12: ['Clicks, last 12 months', 'n', YC, null, 1],
     impr12: ['Impressions, last 12 months', 'n', YI, null, 1], place: ['Average place in Google', 'x', POS, null, 1],
-    read: ['Last read by Google', 'd', READ, null, 1]
+    read: ['Last read by Google', 'd', READ, null, 1],
+    plan: ['Plan', 's', PWORD, null, 0, 1], note: ['Note', 's', NOTE, null, 0, 1], done: ['Done', 'd', PDONE, null, 0, 1],
+    before: ['Score before', 'n', WAS, GWAS, 0, 1]
   };
   var FIGURES = ['address', 'title', 'words', 'published', 'changed', 'visits', 'google', 'score', 'time', 'quick', 'went', 'end',
-    'impressions', 'clicks', 'clicks3', 'clicks12', 'impr12', 'place', 'read'];
+    'impressions', 'clicks', 'clicks3', 'clicks12', 'impr12', 'place', 'read', 'plan', 'note', 'done', 'before'];
   // The comparisons a figure takes: [what the address bar says, as chosen, as the badge says it].
   function comparisons(key) {
     return FIGURE[key] && FIGURE[key][1] === 's' ? [['has', 'contains', 'contains'], ['not', 'does not contain', 'does not contain']]
@@ -371,14 +389,17 @@
   //
   // o says what the rows are about: g (true for Google's visitors), linked (Search Console is connected, so its
   // three columns exist), origin ("https://example.com", put in front of every address), site (the site's
-  // address as shown), from and to (first and last of the days the figures cover, "2026-11-01").
+  // address as shown), from and to (first and last of the days the figures cover, "2026-11-01"), plans (a page
+  // has a plan, so the plan's columns exist).
 
   var REASON = { 1: 'No Google visits', 2: 'Readers leave fast', 4: 'Thin', 5: 'Not indexed' };
   var QUALITY = { 1: 'Low', 2: 'Good', 3: 'Fair', 4: 'Dormant' };
   var MONTH = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  // The columns in the screen's order: heading, the name in a JSON file, whether it holds a number.
+  // The columns in the screen's order: heading, the name in a JSON file, whether it holds a number, whether it
+  // is only in the files, whether it is part of a page's plan.
   var OUT = [
     ['address', 'Address', 'address', 0], ['quality', 'Quality', 'quality', 0], ['reason', 'Reason', 'reason', 0], ['score', 'Score', 'score', 1],
+    ['before', 'Score before', 'score_before', 1, 0, 1], ['plan', 'Plan', 'plan', 0, 0, 1], ['note', 'Note', 'note', 0, 0, 1], ['done', 'Done', 'done', 0, 0, 1],
     ['indexed', 'Indexed', 'indexed', 0], ['impressions', 'Impressions', 'impressions', 1], ['clicks', 'Clicks', 'clicks', 1],
     ['visits', 'Human visits', 'human_visits', 1], ['google', 'From Google', 'from_google', 1], ['time', 'Time on page', 'time_on_page_seconds', 1],
     ['quick', 'Quick exits', 'quick_exits_percent', 1], ['went', 'Clicked through', 'clicked_through_percent', 1], ['end', 'Reached end', 'reached_end_percent', 1],
@@ -392,6 +413,10 @@
     quality: 'Low, Fair, Good, Dormant (no score yet and no visits from Google), or null when there are not enough visits to say',
     reason: 'What is noted about the page: every sign it carries',
     score: '0 to 100. Every visit by a person counts by how long the person used the page (under 5 seconds 0, a minute or more 100), or 100 when it ended with a click on a link to another page. Recent visits count more.',
+    score_before: 'The score on the day the plan was marked done',
+    plan: 'What is planned for the page: Update, Merge, Redirect, Remove or Keep',
+    note: 'The note kept with the page',
+    done: 'Day the plan was marked done',
     indexed: 'Google has the page in its index (Search Console)',
     impressions: 'Times the page was shown in Google search (Search Console)',
     clicks: 'Clicks from Google search (Search Console)',
@@ -412,7 +437,7 @@
   };
   // files: for a file, which also carries the figures beyond the columns.
   function outCols(o, files) {
-    return OUT.filter(function (c) { return (files || !c[4]) && (o.linked || (c[0] !== 'indexed' && !(FIGURE[c[0]] && FIGURE[c[0]][4]))); });
+    return OUT.filter(function (c) { return (files || !c[4]) && (o.plans || !c[5]) && (o.linked || (c[0] !== 'indexed' && !(FIGURE[c[0]] && FIGURE[c[0]][4]))); });
   }
   // 20190303 as "2019-03-03".
   function day(d) { if (d == null) return ''; d = String(d); return d.slice(0, 4) + '-' + d.slice(4, 6) + '-' + d.slice(6, 8); }
@@ -441,6 +466,10 @@
           if (o.state && o.state[r[PID]]) return o.state[r[PID]];
           return r[P.WHY] ? signs(r, o.g).join(', ') : screen && r[P.CLS] === 0 ? 'Not enough visits' : '';
         case 'score': return plain(r[P.SCORE]);
+        case 'before': return plain(r[P.WAS]);
+        case 'plan': return r[PLAN] && r[PLAN] < 6 ? PLANS[r[PLAN]] : '';
+        case 'note': return r[NOTE] || '';
+        case 'done': return day(r[PDONE]);
         case 'indexed': return r[IDX] === 1 ? 'Yes' : r[IDX] === 2 ? 'No' : '';
         case 'impressions': return n(r[IMPR]);
         case 'clicks': return n(r[CLICKS]);
@@ -507,6 +536,7 @@
         quality: QUALITY[r[P.CLS]] || null,
         reason: o.state && o.state[r[PID]] ? o.state[r[PID]] : r[P.WHY] ? signs(r, o.g).join(', ') : null,
         score: nul(r[P.SCORE]),
+        score_before: nul(r[P.WAS]), plan: r[PLAN] && r[PLAN] < 6 ? PLANS[r[PLAN]] : null, note: r[NOTE] || null, done: day(r[PDONE]) || null,
         indexed: r[IDX] === 1 ? true : r[IDX] === 2 ? false : null,
         impressions: nul(r[IMPR]), clicks: nul(r[CLICKS]),
         human_visits: r[VISITS], from_google: r[GOOGLE],
@@ -539,9 +569,9 @@
   }
 
   root.esqList = {
-    F: { PATH: PATH, CLS: CLS, WHY: WHY, GOOGLE: GOOGLE, VISITS: VISITS, MED: MED, WORDS: WORDS, QUICK: QUICK, END: END, PUB: PUB, IDX: IDX, IMPR: IMPR, CLICKS: CLICKS, COV: COV, DET: DET, PID: PID, GCLS: GCLS, GWHY: GWHY, GMED: GMED, GQUICK: GQUICK, GEND: GEND, GDET: GDET, SCORE: SCORE, WENT: WENT, GSCORE: GSCORE, GWENT: GWENT, MOD: MOD, RC: RC, YC: YC, YI: YI, POS: POS, READ: READ, OUT: EXCLUDED, RANK: RANK, DIR: DIR },
+    F: { PATH: PATH, CLS: CLS, WHY: WHY, GOOGLE: GOOGLE, VISITS: VISITS, MED: MED, WORDS: WORDS, QUICK: QUICK, END: END, PUB: PUB, IDX: IDX, IMPR: IMPR, CLICKS: CLICKS, COV: COV, DET: DET, PID: PID, GCLS: GCLS, GWHY: GWHY, GMED: GMED, GQUICK: GQUICK, GEND: GEND, GDET: GDET, SCORE: SCORE, WENT: WENT, GSCORE: GSCORE, GWENT: GWENT, MOD: MOD, RC: RC, YC: YC, YI: YI, POS: POS, READ: READ, OUT: EXCLUDED, PLAN: PLAN, NOTE: NOTE, PDONE: PDONE, WAS: WAS, GWAS: GWAS, PWORD: PWORD, RANK: RANK, DIR: DIR },
     fields: fields, dir: dir, prepare: prepare, counts: counts, topFolders: topFolders, view: view, tree: tree, detail: detail, timed: timed, siteScore: siteScore, SITE_FAIR: SITE_FAIR, SITE_PAGES: SITE_PAGES,
-    REASON: REASON, SIGN: SIGN, signs: signs, badness: badness, QUALITY: QUALITY, daysText: daysText, rate: rate, daysUntil: daysUntil, waitText: waitText, arrivals: arrivals, toCSV: toCSV, toTable: toTable, toMarkdown: toMarkdown, toJSON: toJSON, toAddresses: toAddresses,
+    PLANS: PLANS, plan: plan, REASON: REASON, SIGN: SIGN, signs: signs, badness: badness, QUALITY: QUALITY, daysText: daysText, rate: rate, daysUntil: daysUntil, waitText: waitText, arrivals: arrivals, toCSV: toCSV, toTable: toTable, toMarkdown: toMarkdown, toJSON: toJSON, toAddresses: toAddresses,
     FIGURE: FIGURE, FIGURES: FIGURES, comparisons: comparisons, typed: typed, said: said, matcher: matcher, condsText: condsText, condsFrom: condsFrom, day: day, words: words
   };
 })(typeof window !== 'undefined' ? window : globalThis);

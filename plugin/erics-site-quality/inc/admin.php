@@ -246,6 +246,15 @@ add_action('wp_ajax_erics_site_quality', function () {
             }
             wp_send_json(array('ok' => true, 'n' => erics_site_quality_exclude($wpdb, $items, $text('on') === '1')));
             break;
+        case 'plan':
+            // Right-click on rows, "Plan" and the lines of a page that has one: the pages as [post, address], at
+            // most 5,000 a call.
+            $items = isset($in['items']) && is_string($in['items']) ? json_decode($in['items'], true) : null;
+            if (!is_array($items) || count($items) > 5000 || !in_array($text('what'), array('set', 'note', 'done', 'undone', 'clear'), true)) {
+                wp_send_json(array('error' => 'items'), 400);
+            }
+            wp_send_json(array('ok' => true, 'n' => erics_site_quality_plan($wpdb, $items, $text('what'), $text('value'))));
+            break;
         case 'manage':
             // Right-click on rows, "Manage page": set to draft, publish again, noindex, redirect and its removal. The posts by
             // number, 50 a call. The answer carries the pages changed here as they now stand, and the pages that carry noindex from the SEO plugin itself.

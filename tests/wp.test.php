@@ -635,6 +635,13 @@ $readWell = $pick('cls = 2 AND pid > 0');
 $readSoSo = $pick('cls = 3 AND pid > 0');
 $leftFast = $pick('why = 2 AND pid > 0');
 check('signs: pages to try them on were found', array(count($quietOld), count($readWell), count($readSoSo), count($leftFast)), array(9, 1, 1, 1));
+// The two that people read: their visitors from Google become visitors from another site. A page with a visit from
+// Google is never said to get none, whatever Search Console counts, and these two are to show what is said of a
+// page that is read and not found.
+foreach (array($readWell[0], $readSoSo[0]) as $page) {
+    $wpdb->query("UPDATE {$daily} SET src = 3 WHERE uh = UNHEX('{$page['uh']}') AND src = 1");
+}
+check('signs: the two read pages have no visit from Google left', array((string) $wpdb->last_error, (int) $wpdb->get_var("SELECT COUNT(*) FROM {$daily} WHERE src = 1 AND uh IN (UNHEX('{$readWell[0]['uh']}'), UNHEX('{$readSoSo[0]['uh']}'))")), array('', 0));
 // One of the quiet pages becomes three months old.
 $youngId = (int) $quietOld[8]['pid'];
 $wasDate = $wpdb->get_row($wpdb->prepare("SELECT post_date, post_date_gmt FROM {$wpdb->posts} WHERE ID = %d", $youngId), ARRAY_A);
@@ -680,6 +687,34 @@ check('signs: a page younger than a year is not judged on missing clicks', $sign
 check('signs: a page people read well is good whatever Google does with it', $sign($readWell[0]), '2/0/0');
 check('signs: a page read so-so with no Google visits in a year stays fair, and says so', $sign($readSoSo[0]), '3/1/4');
 check('signs: a good place does not excuse readers who leave fast', $sign($leftFast[0]), '1/2/2');
+// Search Console counts no click, yet this site timed people arriving from Google: its own count is believed.
+$arrivals = array();
+$arrived = function (array $page, $ago, $src, $bin) use ($wpdb, $p, &$arrivals) {
+    $day = gmdate('Y-m-d', time() - $ago * 86400);
+    $arrivals[] = (int) $wpdb->query($wpdb->prepare("INSERT INTO {$p}esq_daily (day, uh, src, bin, n, secs) VALUES (%s, UNHEX(%s), %d, %d, 1, 40)", $day, $page['uh'], $src, $bin));
+    return array($day, $page['uh'], $src, $bin);
+};
+$put = array(
+    $arrived($quietOld[0], 200, 1, 1),   // a person from Google, 200 days ago
+    $arrived($quietOld[1], 200, 2, 1),   // a person from another search engine
+    $arrived($quietOld[1], 201, 1, 3),   // a program that named Google
+    $arrived($quietOld[3], 200, 1, 1),   // a person from Google, before the last 3 months
+);
+$build();
+check('signs: a visit from Google this site timed itself ends "No Google visits"', $sign($quietOld[0]), '0/0/0');
+check('signs: a visit from another search engine or from a program does not', $sign($quietOld[1]), '4/1/12');
+check('signs: a visit from Google before the last 3 months leaves "Lost its Google visits"', $sign($quietOld[3]), '4/1/16');
+$put[] = $arrived($quietOld[3], 60, 1, 2);
+$build();
+check('signs: one in the last 3 months ends it', $sign($quietOld[3]), '0/0/0');
+check('signs: each of those visits was a new line', $arrivals, array(1, 1, 1, 1, 1));
+foreach ($put as $one) {
+    $wpdb->query($wpdb->prepare("DELETE FROM {$p}esq_daily WHERE day = %s AND uh = UNHEX(%s) AND src = %d AND bin = %d", $one[0], $one[1], $one[2], $one[3]));
+}
+// The whole site's days are read afresh, so none of them keeps a visit that is gone.
+$wpdb->query("DELETE FROM {$p}esq_site");
+$build();
+check('signs: without those visits the signs are back', array($sign($quietOld[0]), $sign($quietOld[1]), $sign($quietOld[3])), array('4/1/4', '4/1/12', '4/1/16'));
 // A page people read well that is in the index and gets no click: still good, and the missing visits are noted.
 $wpdb->query($wpdb->prepare("UPDATE {$p}esq_search SET idx = 1, coverage = '' WHERE path = %s", $readWell[0]['path']));
 $wellPub = (string) $wpdb->get_var("SELECT pub FROM {$pages} WHERE uh = UNHEX('{$readWell[0]['uh']}')");
@@ -765,6 +800,59 @@ erics_site_quality_exclude($wpdb, array(array($good, $goodPath)), false);
 $build();
 check('include: everything counts again', array($flag($goodPath), $siteN(), (int) $wpdb->get_var("SELECT COUNT(*) FROM {$p}esq_out")), array('short/0', $allBefore + 5, 0));
 
+// ---- a plan for a page: the person's own mark, kept beside the page
+$wpdb->query("DELETE FROM {$p}esq_plan");
+// What the screen is told about a page's plan: the values after place 33 of its row, or how long a row without one is.
+$planOf = function ($path) use ($wpdb) {
+    foreach (erics_site_quality_data($wpdb)['rows'] as $one) {
+        if ($one[0] === $path) {
+            return count($one) > 35 ? array_slice($one, 34) : 'none';
+        }
+    }
+    return 'not listed';
+};
+$apart = function () use ($wpdb) {
+    return erics_site_quality_data_about($wpdb)['plans'];
+};
+$goodScores = array((int) $row($key($good))['score'], (int) $row($key($good))['gscore']);
+$today = (int) gmdate('Ymd');
+check('plan: nothing is planned to begin with', array($planOf($goodPath), $apart()), array('none', array()));
+check('plan: a post and a list are named', erics_site_quality_plan($wpdb, array(array($good, $goodPath), array(0, '/category/a/'), array(0, 'no-slash'), 'junk'), 'set', 2), 2);
+check('plan: the screen has it with the page\'s row, and the summary is not due again', array($planOf($goodPath), $planOf('/category/a/'), erics_site_quality_is_stale()), array(array(0, 2, '', null, null, null), array(0, 2, '', null, null, null), false));
+check('plan: what is not a plan changes nothing', array(erics_site_quality_plan($wpdb, array(array($good, $goodPath)), 'set', 9), erics_site_quality_plan($wpdb, array(array($good, $goodPath)), 'set', 6), $planOf($goodPath)[1]), array(0, 0, 2));
+erics_site_quality_plan($wpdb, array(array($good, $goodPath)), 'note', "  Add the <b>2026</b>\n figures  ");
+check('plan: a note is one line of plain words, and leaves the plan', $planOf($goodPath), array(0, 2, 'Add the 2026 figures', null, null, null));
+erics_site_quality_plan($wpdb, array(array($good, $goodPath)), 'note', str_repeat('é', 300));
+check('plan: a note is 190 characters at most', mb_strlen($planOf($goodPath)[2]), 190);
+erics_site_quality_plan($wpdb, array(array($good, $goodPath)), 'note', 'Add the 2026 figures');
+erics_site_quality_plan($wpdb, array(array($good, $goodPath)), 'set', 1);
+check('plan: another plan takes its place and the note stays', $planOf($goodPath), array(0, 1, 'Add the 2026 figures', null, null, null));
+erics_site_quality_plan($wpdb, array(array($good, $goodPath), array(0, '/never-planned/')), 'done');
+check('plan: done keeps today and the two scores of that day', $planOf($goodPath), array(0, 1, 'Add the 2026 figures', $today, $goodScores[0], $goodScores[1]));
+check('plan: done is for pages with a plan only', (int) $wpdb->get_var("SELECT COUNT(*) FROM {$p}esq_plan"), 2);
+$wpdb->query("UPDATE {$pages} SET score = 3 WHERE uh = UNHEX('" . $key($good) . "')");
+erics_site_quality_plan($wpdb, array(array($good, $goodPath), array(0, '/category/a/')), 'done');
+erics_site_quality_plan($wpdb, array(array($good, $goodPath), array(0, '/category/a/')), 'set', 4);
+check('plan: a plan that is done is left as it was, by "done" again and by a new plan', array($planOf($goodPath), $planOf('/category/a/')[1]), array(array(0, 1, 'Add the 2026 figures', $today, $goodScores[0], $goodScores[1]), 2));
+$wpdb->query("UPDATE {$pages} SET score = {$goodScores[0]} WHERE uh = UNHEX('" . $key($good) . "')");
+erics_site_quality_exclude($wpdb, array(array($good, $goodPath)), true);
+check('plan: an excluded page says both', $planOf($goodPath)[0], 1);
+erics_site_quality_exclude($wpdb, array(array($good, $goodPath)), false);
+erics_site_quality_plan($wpdb, array(array($good, $goodPath)), 'undone');
+check('plan: the way back from done', $planOf($goodPath), array(0, 1, 'Add the 2026 figures', null, null, null));
+// A page that is not in the summary (removed, merged into another): its plan is told apart from the rows.
+erics_site_quality_plan($wpdb, array(array(0, '/gone/')), 'note', 'Ask the author');
+erics_site_quality_plan($wpdb, array(array(987654, '/gone-post/')), 'set', 3);
+erics_site_quality_plan($wpdb, array(array(987654, '/gone-post/')), 'done');
+$told = $apart();
+usort($told, function ($x, $y) { return strcmp($x[1], $y[1]); });
+check('plan: the plan of a page outside the summary is told apart, a note alone too', $told, array(array(987654, '/gone-post/', 3, '', $today, null, null), array(0, '/gone/', 6, 'Ask the author', null, null, null)));
+erics_site_quality_plan($wpdb, array(array(0, '/gone/'), array($good, $goodPath)), 'note', '');
+check('plan: an empty note takes the note away, and the page with nothing else', array(count($apart()), $planOf($goodPath)), array(1, array(0, 1, '', null, null, null)));
+erics_site_quality_plan($wpdb, array(array($good, $goodPath), array(987654, '/gone-post/')), 'clear');
+check('plan: cleared', array($planOf($goodPath), $apart(), (int) $wpdb->get_var("SELECT COUNT(*) FROM {$p}esq_plan")), array('none', array(), 1));
+check('plan: a row without one ends where it did before', count($screenRow($goodPath)) <= 34, true);
+
 // ---- the pages by level, kept day by day so the site score can be drawn over time
 $levelsOf = function ($where = '1 = 1') use ($wpdb, $pages) {
     return array_map('intval', $wpdb->get_row("SELECT SUM(cls = 2), SUM(cls = 3), SUM(cls = 1), SUM(score IS NOT NULL), SUM(gcls = 2), SUM(gcls = 3), SUM(gcls = 1), SUM(gscore IS NOT NULL) FROM {$pages} p WHERE {$where}", ARRAY_N));
@@ -808,6 +896,7 @@ $cleared = erics_site_quality_build_state();
 check('clear: every measured visit is gone', array((int) $wpdb->get_var("SELECT COUNT(*) FROM {$daily}"), (int) $wpdb->get_var("SELECT COUNT(*) FROM {$urls}"), (int) $wpdb->get_var("SELECT COUNT(*) FROM {$p}esq_sums"), (int) $wpdb->get_var("SELECT COUNT(*) FROM {$p}esq_site"), (int) $wpdb->get_var("SELECT COUNT(*) FROM {$p}esq_live")), array(0, 0, 0, 0, 0));
 check('clear: the summary on screen is withdrawn and a new one is due', array($cleared['phase'], $cleared['num'] > $stale['num'], (string) $cleared['shown'], erics_site_quality_is_stale()), array('done', true, '', true));
 check('clear: an excluded page stays excluded', (int) $wpdb->get_var("SELECT COUNT(*) FROM {$p}esq_out"), 1);
+check('clear: a page\'s plan stays', (int) $wpdb->get_var("SELECT COUNT(*) FROM {$p}esq_plan"), 1);
 check('clear: the settings stay', array((int) get_option('erics_site_quality_period'), (int) get_option('erics_site_quality_welcomed')), array(7, 1));
 check('clear: the pages by level of past days are forgotten', get_option('erics_site_quality_levels', 'none'), 'none');
 $build();
@@ -842,6 +931,7 @@ erics_site_quality_reset($wpdb);
 check('reset: the menu entry is back where it was on the day of install', get_option('erics_site_quality_menu', 'none'), 'none');
 check('reset: the visits, what Google sent and the settings are gone', array((int) $wpdb->get_var("SELECT COUNT(*) FROM {$daily}"), (int) $wpdb->get_var("SELECT COUNT(*) FROM {$p}esq_search"), get_option('erics_site_quality_period', 'none'), get_option('erics_site_quality_welcomed', 'none'), get_option('erics_site_quality_search', 'none'), get_option('erics_site_quality_google', 'none')), array(0, 0, 'none', 'none', 'none', 'none'));
 check('reset: no page is excluded any more', array((int) $wpdb->get_var("SELECT COUNT(*) FROM {$p}esq_out"), get_option('erics_site_quality_out', 'none')), array(0, 'none'));
+check('reset: no page has a plan any more', (int) $wpdb->get_var("SELECT COUNT(*) FROM {$p}esq_plan"), 0);
 check('reset: the key the collector signs with stays, so measuring goes on', (string) get_option('erics_site_quality_key', '') !== '', true);
 
 // ---- an update never makes the dashboard wait on the self-check

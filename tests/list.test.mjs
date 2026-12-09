@@ -480,7 +480,56 @@ test('an excluded page is marked 1, every other 0, whatever the server left out'
   // The server leaves off what is not known at the end of a row; an excluded page carries all of it and the mark.
   const rows = L.prepare([short('/b/').concat([20190303, 0, 25, 3180, 493, 20261112, 1]), short('/a/'), short('/c/').concat([20200101])]);
   same(rows.map((r) => [r[L.F.PATH], r[L.F.MOD], r[L.F.YC], r[L.F.READ], r[L.F.OUT], r[L.F.RANK], r[L.F.DIR], r.length]),
-    [['/a/', null, null, null, 0, 0, '/', 37], ['/b/', 20190303, 25, 20261112, 1, 1, '/', 37], ['/c/', 20200101, null, null, 0, 2, '/', 37]]);
+    [['/a/', null, null, null, 0, 0, '/', 43], ['/b/', 20190303, 25, 20261112, 1, 1, '/', 43], ['/c/', 20200101, null, null, 0, 2, '/', 43]]);
+});
+
+test('a page\'s plan: read from its row, sorted, filtered, and in copies and files only once a page has one', () => {
+  const page = (path, o, plan) => { const r = new Array(34).fill(null); r[0] = path; Object.keys(o).forEach((k) => { r[L.F[k]] = o[k]; }); return plan ? r.concat([0], plan) : r; };
+  // A planned page's row carries every value, then: plan, note, day done, score then, Google's score then.
+  const rows = L.prepare([
+    page('/a/', { VISITS: 9, SCORE: 96, GSCORE: 90, CLS: 2 }, [1, 'Add the 2026 figures', 20261112, 41, 38]),
+    page('/b/', { VISITS: 8, SCORE: 24, CLS: 1 }, [2, '', null, null, null]),
+    page('/c/', { VISITS: 7, SCORE: 70, CLS: 2 }),
+    page('/d/', { VISITS: 6, SCORE: 58, CLS: 3 }, [1, '', 20261120, 27, null]),
+    page('/e/', { VISITS: 5 }, [6, 'Ask the author', null, null, null]),
+  ]);
+  const F = L.F, plan = (r) => [r[F.PLAN], r[F.NOTE], r[F.PDONE], r[F.WAS], r[F.GWAS], r[F.PWORD], r[F.OUT]];
+  same(rows.map(plan), [[1, 'Add the 2026 figures', 20261112, 41, 38, 'Update', 0], [2, null, null, null, null, 'Merge', 0],
+    [null, null, null, null, null, null, 0], [1, null, 20261120, 27, null, 'Update', 0], [6, 'Ask the author', null, null, null, 'Note', 0]]);
+  assert.equal(L.fields(false).WAS, F.WAS);
+  assert.equal(L.fields(true).WAS, F.GWAS);
+  // Sorted by the plan, the day done or the score before: pages without one go last either way.
+  const order = (sort, way, g) => L.view(rows, 'plan', '', sort, way, !!g).map((r) => r[0]);
+  same(order('plan', 'asc'), ['/a/', '/d/', '/b/', '/e/', '/c/']);
+  same(order('done', 'desc'), ['/d/', '/a/', '/b/', '/c/', '/e/']);
+  same(order('before', 'asc'), ['/d/', '/a/', '/b/', '/c/', '/e/']);
+  same(order('before', 'asc', true), ['/a/', '/b/', '/c/', '/d/', '/e/']);
+  // The filter: the plan and the note by their words, the day done as a day, the score before as a number.
+  const pass = (conds, g) => L.view(rows, 'all', '', 'address', 'asc', !!g, L.matcher(conds, !!g)).map((r) => r[0]);
+  same(pass([{ f: 'plan', op: 'has', t: 'update' }]), ['/a/', '/d/']);
+  same(pass([{ f: 'note', op: 'has', t: 'figures' }]), ['/a/']);
+  same(pass([{ f: 'done', op: 'gt', t: '2026-11-12' }]), ['/d/']);
+  same(pass([{ f: 'before', op: 'lt', t: '40' }]), ['/d/']);
+  same(pass([{ f: 'before', op: 'lt', t: '40' }], true), ['/a/']);
+  assert.equal(L.said({ f: 'before', op: 'lt', t: '40' }), 'Score before under 40');
+  // Copies and files: the plan's columns are there once a page has a plan, and only then.
+  const o = { ...about, linked: false };
+  assert.equal(L.toCSV(rows, o).split('\n')[0], 'Address,Quality,Reason,Score,Human visits,From Google,Time on page,Quick exits,Clicked through,Reached end,Words,Published,Last changed');
+  const lines = L.toCSV(rows, { ...o, plans: true }).split('\n');
+  assert.equal(lines[0], 'Address,Quality,Reason,Score,Score before,Plan,Note,Done,Human visits,From Google,Time on page,Quick exits,Clicked through,Reached end,Words,Published,Last changed');
+  assert.equal(lines[1], 'https://www.example.com/a/,Good,,96,41,Update,Add the 2026 figures,2026-11-12,9,,,,,,,,');
+  assert.equal(lines[5], 'https://www.example.com/e/,Not enough visits,,,,,Ask the author,,5,,,,,,,,');
+  assert.equal(L.toTable(rows, { ...o, plans: true }).split('\n')[0].split('\t').slice(3, 8).join(','), 'Score,Score before,Plan,Note,Done');
+  const json = JSON.parse(L.toJSON(rows, { ...o, plans: true }));
+  same([json.pages[0].plan, json.pages[0].note, json.pages[0].done, json.pages[0].score_before, json.pages[2].plan, json.pages[4].plan, json.pages[4].note],
+    ['Update', 'Add the 2026 figures', '2026-11-12', 41, null, null, 'Ask the author']);
+  assert.equal(typeof json.fields.score_before, 'string');
+  assert.equal('plan' in JSON.parse(L.toJSON(rows, o)).pages[0], false);
+  // A plan written into a row, and taken out of it again.
+  L.plan(rows[2], [3, 'Send to /b/', null, null, null]);
+  same(plan(rows[2]), [3, 'Send to /b/', null, null, null, 'Redirect', 0]);
+  L.plan(rows[2], null);
+  same(plan(rows[2]), [null, null, null, null, null, null, 0]);
 });
 
 test('conditions on the figures: what is typed, what the badge says, which rows pass', () => {

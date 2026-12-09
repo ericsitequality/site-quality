@@ -17,7 +17,7 @@
   // "No Google visits" (1) is not among them: it says how well a page is found, not how good it is.
   function reasons() { return linked() ? [5, 2, 4] : [2, 4]; }
   function tabs() {
-    return [['all', 'All'], ['low', 'Low quality']].concat(reasons().map(function (k) { return ['r' + k, REASON[k]]; }), linked() ? [['dor', L.QUALITY[4]]] : [], [['nev', 'Not enough visits'], ['fair', 'Fair'], ['good', 'Good']], OUT.length ? [['out', 'Excluded']] : [], CHANGED.length ? [['mg', 'Changed']] : []);
+    return [['all', 'All'], ['low', 'Low quality']].concat(reasons().map(function (k) { return ['r' + k, REASON[k]]; }), linked() ? [['dor', L.QUALITY[4]]] : [], [['nev', 'Not enough visits'], ['fair', 'Fair'], ['good', 'Good']], PLANNED.length ? [['plan', 'Planned']] : [], OUT.length ? [['out', 'Excluded']] : [], CHANGED.length ? [['mg', 'Changed']] : []);
   }
   // How many of a folder's addresses carry a reason (see list.js for where each sits).
   function inFolder(st, k) { return k === 5 ? st[8] : st[k + 1]; }
@@ -26,7 +26,8 @@
     address: ['Address', 176], quality: ['Quality', 52, 1], reason: ['Status', 150], score: ['Score', 46],
     indexed: ['Indexed', 58], impressions: ['Impressions', 78, 1], clicks: ['Clicks', 52, 1],
     visits: ['Human visits', 92, 1], google: ['From Google', 90, 1], time: ['Time on page', 86, 1],
-    quick: ['Quick exits', 78, 1], went: ['Clicked through', 106, 1], end: ['Reached end', 86, 1], words: ['Words', 56, 1], published: ['Published', 63, 1]
+    quick: ['Quick exits', 78, 1], went: ['Clicked through', 106, 1], end: ['Reached end', 86, 1], words: ['Words', 56, 1], published: ['Published', 63, 1],
+    plan: ['Plan', 70], before: ['Before', 50], done: ['Done', 82]
   };
   // What each heading of the list and each line of the big graph stands for: shown under it while the pointer rests there.
   var TIPS = {
@@ -53,7 +54,10 @@
   function tipOf(words) { return words ? ' data-tip="' + words.replace(/&/g, '&amp;').replace(/"/g, '&quot;') + '" aria-description="' + words.replace(/&/g, '&amp;').replace(/"/g, '&quot;') + '"' : ''; }
   function linked() { return !!(cfg.google && cfg.google.connected); }
   function cols() {
-    return ['address', 'quality', 'score', 'reason'].concat(linked() ? ['indexed', 'impressions', 'clicks'] : [], ['visits', 'google', 'time', 'quick', 'went', 'end', 'words', 'published']);
+    // A page's plan has its column beside Status once any page has one. Under "Planned" it sits with the score
+    // the page had when the plan was marked done, and the day that was.
+    var own = S.tab === 'plan' ? ['before', 'plan', 'done', 'reason'] : PLANNED.length ? ['reason', 'plan'] : ['reason'];
+    return ['address', 'quality', 'score'].concat(own, linked() ? ['indexed', 'impressions', 'clicks'] : [], ['visits', 'google', 'time', 'quick', 'went', 'end', 'words', 'published']);
   }
   // Whose figures a column holds: Google's own, what this site measured, or facts about the page itself.
   // A band above the headings names each group; the first two are tinted all the way down the list.
@@ -84,7 +88,7 @@
       var w = Math.round(own * (13 + textPlus) / 13) + 6 + (/ gs/.test(mark(k)) ? 5 : 0) + (/ ge/.test(mark(k)) ? 5 : 0), set = UI.cols[colKey(k)];
       // The status of a page still gathering visits ends in five small blocks, which keep their size at every zoom.
       // Only the tabs that can list such a page give the column that room.
-      if (k === 'reason' && own === COL.reason[1] && (S.tab === 'all' || S.tab === 'nev' || S.tab === 'out')) w += 78;
+      if (k === 'reason' && own === COL.reason[1] && (S.tab === 'all' || S.tab === 'nev' || S.tab === 'out' || S.tab === 'plan')) w += 78;
       // A column the person sized keeps that width; otherwise the address takes whatever room is left.
       if (set) w = set;
       parts.push(k === 'address' && !set ? 'minmax(' + w + 'px, 1fr)' : w + 'px');
@@ -148,6 +152,17 @@
   // Pages that carry noindex through the SEO plugin's own switch and were not given it here, by post: the menu
   // offers "Remove noindex" for them too.
   var NOIDX = {};
+  // What the person plans to do with pages (right-click, "Plan"). PLANS: every plan by page, {pid, path, v}, where
+  // v is [plan, note, the day it was marked done, the score then, Google's score then] as list.js writes it into
+  // a row. PLANNED: the rows of those pages, shown under "Planned". A planned page that is no longer in the
+  // summary (removed, merged into another) has its address and nothing else: its row is kept in apart. minePlan:
+  // what the person changed in this window, by page (null for a plan cleared), which stands until the server has it.
+  var PLANS = {}, PLANNED = [], apart = {}, minePlan = {};
+  function pkey(r) { return r[F.PID] > 0 ? 'p' + r[F.PID] : 'u' + r[F.PATH]; }
+  // The row in the summary that a plan belongs to, if it is there.
+  function rowOf(key) { var r = key.charAt(0) === 'p' ? byPid[key.slice(1)] : byPath[key.slice(1)]; return r && pkey(r) === key ? r : null; }
+  // Writes a page's plan, or that it has none, into a row of it.
+  function stamp(r) { var p = PLANS[pkey(r)]; return L.plan(r, p ? p.v : null); }
   function noidxFrom(ids) { NOIDX = {}; (ids || []).forEach(function (id) { NOIDX[id] = true; }); }
   var about = {}, said = [];   // facts about the summary as a whole; what Google says about a page's place in its index
   var counts = null, folders = [];
@@ -348,12 +363,12 @@
   function drawFoot() {
     var words = fetchingText();
     el.foot.innerHTML = (words ? '<span class="esq-fetching" role="status">' + words + '</span>' : '') +
-      (DATA ? 'Filter total: <b>' + num(VIEW.length) + '</b> of ' + num(S.tab === 'out' ? OUT.length : S.tab === 'mg' ? CHANGED.length : counts.all) : '');
+      (DATA ? 'Filter total: <b>' + num(VIEW.length) + '</b> of ' + num(S.tab === 'out' ? OUT.length : S.tab === 'mg' ? CHANGED.length : S.tab === 'plan' ? PLANNED.length : counts.all) : '');
   }
 
   function drawHead() {
     var list = cols(), g = cfg.google || {};
-    el.band.innerHTML = '<span style="grid-column:span ' + (S.view === 'tree' ? 1 : 2) + '"></span><span style="grid-column:span 3"></span>' +
+    el.band.innerHTML = '<span style="grid-column:span ' + (S.view === 'tree' ? 1 : 2) + '"></span><span style="grid-column:span ' + (list.indexOf(linked() ? 'indexed' : 'visits') - 1) + '"></span>' +
       GROUPS.map(function (grp) {
         var n = grp[2].filter(function (k) { return list.indexOf(k) >= 0; }).length;
         if (!n) return '';
@@ -396,6 +411,10 @@
       case 'went': return figure(r, m, pct(r[P.WENT]));
       case 'end': return figure(r, m, pct(r[P.END]));
       case 'words': return '<span class="r dim">' + num(r[F.WORDS]) + '</span>';
+      // The plan in a word; the note shows while the pointer rests on it.
+      case 'plan': return r[F.PLAN] ? '<span class="w" title="' + esc(r[F.NOTE] || '') + '">' + L.PLANS[r[F.PLAN]] + '</span>' : '<span></span>';
+      case 'before': return '<span class="sc">' + scoreHtml(r[P.WAS], null) + '</span>';
+      case 'done': return '<span class="dim">' + doneText(r[F.PDONE]) + '</span>';
       case 'published': return '<span class="r dim">' + year(r) + '</span>';
     }
     return '<span></span>';
@@ -424,6 +443,8 @@
       QBAR.map(function (b, i) { return '<rect x="' + b[0] + '" y="' + b[1] + '" width="12" height="' + b[2] + '" rx="3" fill="' + (i < level ? QCOLOR[level] : '#e4e7ef') + '"></rect>'; }).join('') + '</svg>';
   }
   function year(r) { return r[F.PUB] == null ? '' : Math.floor(r[F.PUB] / 10000); }
+  // The day a plan was marked done, 20261112 as "Nov 12"; with its year when that is not this year.
+  function doneText(d) { if (d == null) return ''; var s = L.day(d); return shortDay(s) + (s.slice(0, 4) === utcToday().slice(0, 4) ? '' : ' ' + s.slice(0, 4)); }
   // Why a page is low quality. A page Google keeps out of its index says so in Google's own words.
   // The strongest sign that a page is low quality, in Google's own words where they are Google's; then all of them.
   function whyText(r) { return r[P.WHY] === 5 ? (said[r[F.COV]] || REASON[5]) : L.signs(r, S.google)[0] || ''; }
@@ -583,7 +604,7 @@
   function readAddress() {
     var h = new URLSearchParams(window.location.hash.slice(1));
     var tab = h.get('tab'), view = h.get('view'), sort = h.get('sort'), order = h.get('order');
-    if (/^(all|low|dor|nev|fair|good|out|mg|r[1245])$/.test(tab || '')) S.tab = tab;
+    if (/^(all|low|dor|nev|fair|good|out|mg|plan|r[1245])$/.test(tab || '')) S.tab = tab;
     // An address kept from before: "No Google visits" was a reason for low quality then.
     if (S.tab === 'r1') S.tab = 'dor';
     S.time = h.get('time') === '1';
@@ -618,8 +639,9 @@
     if (DATA && S.tab === 'out' && !OUT.length) S.tab = 'all';
     if (S.tab === 'dor' && !linked()) S.tab = 'all';
     if (DATA && S.tab === 'mg' && !CHANGED.length) S.tab = 'all';
+    if (DATA && S.tab === 'plan' && !PLANNED.length) S.tab = 'all';
     wantTitles();
-    VIEW = DATA ? L.view(S.tab === 'out' ? OUT : S.tab === 'mg' ? CHANGED : DATA, S.tab, S.q, S.sort, S.order, S.google, L.matcher(S.conds, S.google, TITLES), statusSort) : [];
+    VIEW = DATA ? L.view(S.tab === 'out' ? OUT : S.tab === 'mg' ? CHANGED : S.tab === 'plan' ? PLANNED : DATA, S.tab, S.q, S.sort, S.order, S.google, L.matcher(S.conds, S.google, TITLES), statusSort) : [];
     drawConds();
     nodes = DATA && S.view === 'tree' ? L.tree(VIEW, S.google) : {};
     drawTabs();
@@ -672,6 +694,16 @@
       if (mine.hasOwnProperty(one[F.PATH])) one[F.OUT] = mine[one[F.PATH]];
       byPath[one[F.PATH]] = one; if (one[F.PID] > 0) byPid[one[F.PID]] = one;
     }
+    // The plans as the server has them: with the rows of their pages, and apart for pages that are not in the
+    // summary. A plan changed here a moment before this summary was made stands over what it says.
+    PLANS = {}; apart = {};
+    for (k = 0; k < ALL.length; k++) if (ALL[k][F.PLAN]) PLANS[pkey(ALL[k])] = { pid: ALL[k][F.PID] > 0 ? ALL[k][F.PID] : 0, path: ALL[k][F.PATH], v: [ALL[k][F.PLAN], ALL[k][F.NOTE], ALL[k][F.PDONE], ALL[k][F.WAS], ALL[k][F.GWAS]] };
+    (about.plans || []).forEach(function (p) { var key = p[0] > 0 ? 'p' + p[0] : 'u' + p[1]; if (!PLANS[key]) PLANS[key] = { pid: p[0], path: p[1], v: p.slice(2) }; });
+    Object.keys(minePlan).forEach(function (key) {
+      if (minePlan[key]) PLANS[key] = minePlan[key]; else delete PLANS[key];
+      var row = rowOf(key);
+      if (row) stamp(row);
+    });
     sift();
     // The live sign carries on from the moment this summary was made.
     if (about.built) live.since = Math.max(live.since, about.built);
@@ -710,6 +742,117 @@
       CHANGED.push(c[2] === 2 && byPid[c[0]] ? byPid[c[0]] : blankRow(c[0], c[1]));
     });
     counts.mg = CHANGED.length;
+    // "Planned": every page with a plan or a note, whichever tab it would otherwise be under.
+    CHANGED.forEach(stamp);
+    PLANNED = Object.keys(PLANS).map(function (key) {
+      var p = PLANS[key];
+      return L.plan(rowOf(key) || apart[key] || (apart[key] = blankRow(p.pid, p.path)), p.v);
+    });
+    counts.plan = PLANNED.length;
+  }
+
+  // ---------- "Plan": what the person means to do with a page, their note on it, and the plan marked done.
+  // It is a mark kept beside the page and changes nothing about the page itself.
+
+  // The lines of the menu for these pages. Each acts on the pages it fits, and says how many when several are picked.
+  function planItems(rows) {
+    var n = rows.length, kinds = [1, 2, 3, 4, 5].map(function (k) { return ['pl-set-' + k, L.PLANS[k]]; });
+    var planned = rows.filter(function (r) { return r[F.PLAN]; }).length, done = rows.filter(function (r) { return r[F.PDONE]; }).length;
+    function pages(k) { return num(k) + (k === 1 ? ' page' : ' pages'); }
+    if (n === 1) {
+      var note = ['pl-note', rows[0][F.NOTE] ? 'Change note' : 'Add a note'];
+      if (!planned) return [['pl', 'Plan', '', kinds.concat([note])]];
+      // A plan that is marked done stays as it was on that day: the way back comes first.
+      if (done) return [['pl-undone', 'Mark as not done'], note, ['pl-clear', 'Clear plan']];
+      return [['pl-done', 'Mark as done'], ['pl', rows[0][F.PLAN] === 6 ? 'Plan' : 'Change plan', '', kinds], note, ['pl-clear', 'Clear plan']];
+    }
+    var items = [];
+    if (n - done) items.push(['pl', 'Plan ' + pages(n - done), '', kinds]);
+    if (planned - done) items.push(['pl-done', 'Mark ' + pages(planned - done) + ' as done']);
+    if (done) items.push(['pl-undone', 'Mark ' + pages(done) + ' as not done']);
+    if (planned) items.push(['pl-clear', 'Clear plan from ' + pages(planned)]);
+    return items;
+  }
+  // A line of the menu was chosen: the pages it fits, and what it does to them.
+  function planAsk(what, rows, at) {
+    if (what === 'note') { noteBox(rows[0], at); return; }
+    if (what.slice(0, 4) === 'set-') setPlan('set', rows.filter(function (r) { return !r[F.PDONE]; }), Number(what.slice(4)), at);
+    else if (what === 'done') setPlan('done', rows.filter(function (r) { return r[F.PLAN] && !r[F.PDONE]; }), null, at);
+    else if (what === 'undone') setPlan('undone', rows.filter(function (r) { return r[F.PDONE]; }), null, at);
+    else if (what === 'clear') setPlan('clear', rows.filter(function (r) { return r[F.PLAN]; }), null, at);
+  }
+  // The note of one page: a line of the person's own words. Saved empty, the note is gone.
+  function noteBox(r, at) {
+    var has = r[F.NOTE] || '', title = has ? 'Change note' : 'Add a note';
+    var veil = overlay('esq-sure esq-note', '<h2>' + title + '</h2><p class="at">' + esc(r[F.PATH]) + '</p>' +
+      '<label class="esq-find"><input type="text" aria-label="Note" maxlength="190" autocomplete="off"></label>' +
+      '<footer><button type="button" data-shut="1">Cancel</button><button type="button" class="go">Save</button></footer>', title);
+    var box = veil.querySelector('input');
+    box.value = has;
+    function save() {
+      var text = box.value.replace(/\s+/g, ' ').trim();
+      veil.shut();
+      if (text !== has) setPlan('note', [r], text, at);
+    }
+    veil.querySelector('.go').addEventListener('click', save);
+    box.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); save(); } });
+    box.focus(); box.select();
+  }
+  // Does it. The screen follows at once; the server is told behind it, 2,000 pages a call, one change after the
+  // other in the order they were made. what: 'set' (value is the plan), 'note' (value is the note), 'done',
+  // 'undone', 'clear'.
+  var planLine = Promise.resolve(), planSends = 0;
+  function setPlan(what, rows, value, at) {
+    if (!rows.length) return;
+    var today = Number(utcToday().replace(/-/g, '')), keys = rows.map(pkey), before = keys.map(function (key) { return PLANS[key] || null; });
+    function put(key, r, now) {
+      if (now) PLANS[key] = now; else delete PLANS[key];
+      stamp(r);
+      var twin = rowOf(key);
+      if (twin && twin !== r) stamp(twin);
+    }
+    rows.forEach(function (r, i) {
+      var v = before[i] ? before[i].v.slice() : [6, null, null, null, null];
+      if (what === 'set') v[0] = value;
+      else if (what === 'note') v[1] = value || null;
+      else if (what === 'done') { v[2] = today; v[3] = r[F.SCORE]; v[4] = r[F.GSCORE]; }
+      else if (what === 'undone') { v[2] = null; v[3] = null; v[4] = null; }
+      // A page left with neither a plan nor a note has none.
+      var now = what === 'clear' || (v[0] === 6 && !v[1]) ? null : { pid: r[F.PID] > 0 ? r[F.PID] : 0, path: r[F.PATH], v: v };
+      minePlan[keys[i]] = now;
+      put(keys[i], r, now);
+    });
+    // Under "Planned", the row that takes the place of the open one when it leaves becomes the open row.
+    if (S.tab === 'plan' && selRow && !PLANS[pkey(selRow)]) {
+      var from = Math.max(0, VIEW.indexOf(selRow)), next = null, i;
+      for (i = from; i < VIEW.length && !next; i++) if (PLANS[pkey(VIEW[i])]) next = VIEW[i];
+      for (i = from - 1; i >= 0 && !next; i--) if (PLANS[pkey(VIEW[i])]) next = VIEW[i];
+      S.sel = next ? next[F.PATH] : null;
+    }
+    function redraw() { unpick(); sift(); show(true); }
+    redraw();
+    var items = rows.map(function (r) { return [r[F.PID] > 0 ? r[F.PID] : 0, r[F.PATH]]; }), sent = 0;
+    function send() {
+      var part = items.slice(sent, sent + 2000);
+      sent += part.length;
+      return api('plan', { what: what, items: JSON.stringify(part), value: what === 'set' || what === 'note' ? value : null }).then(function (a) {
+        if (!a || !a.ok) throw new Error('refused');
+        return sent < items.length ? send() : null;
+      });
+    }
+    planSends++;
+    planLine = planLine.then(send).then(function () {
+      planSends--;
+      if (!planSends) minePlan = {};
+    }, function () {
+      // The server did not take it: the screen goes back to what the server has.
+      planSends--;
+      rows.forEach(function (r, i) { delete minePlan[keys[i]]; put(keys[i], r, before[i]); });
+      if (!planSends) minePlan = {};
+      flash('Not changed', at.x, at.y);
+      redraw();
+      fetchData();
+    });
   }
   function blankRow(pid, path) {
     var r = [];
@@ -1199,7 +1342,11 @@
         kv('Quality', qualityBars(r[P.CLS]) + (L.QUALITY[r[P.CLS]] || '')) +
         kv('Reason', r[P.WHY] ? esc(whyAll(r)) : r[P.CLS] === 0 && timedOf(r) ? progressText(r, outlook()).join(' ') : '') +
         (linked() ? kv('Index status', esc(said[r[F.COV]] || (r[F.IDX] === 1 ? 'Yes' : r[F.IDX] === 2 ? 'No' : ''))) : '') +
-        kv('Words', num(r[F.WORDS])) + kv('Published', year(r)) + kv('Last changed', dayText(r[F.MOD])) + '</div>' +
+        kv('Words', num(r[F.WORDS])) + kv('Published', year(r)) + kv('Last changed', dayText(r[F.MOD])) +
+        // The page's plan, for a page that has one: what is planned, the note, and once it is done the day and the score then.
+        (r[F.PLAN] ? (r[F.PLAN] < 6 ? kv('Plan', L.PLANS[r[F.PLAN]]) : '') +
+          (r[F.NOTE] ? '<div><span title="Note">Note</span><span title="' + esc(r[F.NOTE]) + '">' + esc(r[F.NOTE]) + '</span></div>' : '') +
+          (r[F.PDONE] ? kv('Done', dayText(r[F.PDONE])) + kv('Score before', scoreHtml(r[P.WAS], null)) : '') : '') + '</div>' +
       (linked() ? '<div class="esq-kv nums goog"><div><span>Google Search Console</span><span></span></div>' +
         kv('Impressions, ' + esc(days), num(r[F.IMPR])) + kv('Clicks, ' + esc(days), num(r[F.CLICKS])) +
         kv('Clicks, last 3 months', num(r[F.RC])) + kv('Clicks, last 12 months', num(r[F.YC])) + kv('Impressions, last 12 months', num(r[F.YI])) +
@@ -1317,7 +1464,7 @@
   // stay those of the whole site; the conditions narrow the list, and with it what is copied and exported.
 
   // The figures a condition can be about: Search Console's only while it is connected.
-  function figures() { return L.FIGURES.filter(function (k) { return linked() || !L.FIGURE[k][4]; }); }
+  function figures() { return L.FIGURES.filter(function (k) { return (linked() || !L.FIGURE[k][4]) && (PLANNED.length || !L.FIGURE[k][5]); }); }
   // A new line of the filter, nothing typed yet: the figure with the first of its comparisons.
   function blank(k) { return { f: k, op: L.comparisons(k)[0][0], t: '' }; }
   // The titles of the site's posts in small letters, by the post's number. They are not part of the summary: one
@@ -1557,7 +1704,7 @@
     if (about.first && about.first > from && about.first <= to) from = about.first;
     var state = null;
     if (S.tab === 'mg') { state = {}; Object.keys(MG).forEach(function (id) { state[id] = mgText(MG[id]); }); }
-    return { g: S.google, linked: linked(), origin: cfg.origin, site: cfg.site, from: from, to: to, state: state };
+    return { g: S.google, linked: linked(), origin: cfg.origin, site: cfg.site, from: from, to: to, state: state, plans: PLANNED.length > 0 };
   }
   function asText(kind, rows) {
     var o = outAbout();
@@ -1633,6 +1780,9 @@
     var manageLines = manageItems(own), offline = (many ? pickedRows() : [r]).some(function (x) { return isOff(x) || isMoved(x); });
     if (manageLines.length) items.push(['mg', many ? 'Manage ' + num(own.length) + ' pages' : 'Manage page', '', manageLines]);
     if (items.length) items.push(null);
+    // The page's plan: a mark of the person's own, for any page and whoever may open this screen.
+    planItems(many ? pickedRows() : [r]).forEach(function (it) { items.push(it); });
+    items.push(null);
     items.push(['addr', many ? 'Copy ' + num(n) + ' URLs' : 'Copy URL'], ['table', many ? 'Copy ' + num(n) + ' rows' : 'Copy row'], ['md', 'Copy as Markdown'], ['json', 'Copy as JSON'], null);
     // Last, apart from the rest: take the page out of every count and score, or put it back.
     var back = S.tab === 'out', word = back ? 'Include' : 'Exclude';
@@ -1657,6 +1807,7 @@
       else if (v.slice(0, 2) === 'f-') saveRows(v.slice(2));
       else if (v.slice(0, 3) === 'op-') window.open(onPageLink(v.slice(3), r), '_blank', 'noopener,noreferrer');
       else if (v.slice(0, 3) === 'mg-') manageAsk(v.slice(3), own, here);
+      else if (v.slice(0, 3) === 'pl-') planAsk(v.slice(3), many ? pickedRows() : [r], here);
       else copyRows(v, here);
     });
   }
@@ -1705,6 +1856,9 @@
       line('Reason', r[P.WHY] ? whyAll(r) : r[P.CLS] === 0 && timedOf(r) ? progressText(r, outlook()).join(' ') : '');
       if (linked()) line('Index status', said[r[F.COV]] || (r[F.IDX] === 1 ? 'Yes' : r[F.IDX] === 2 ? 'No' : ''));
       line('Words', r[F.WORDS] == null ? '' : r[F.WORDS]); line('Published', year(r)); line('Last changed', L.day(r[F.MOD]));
+      if (r[F.PLAN] && r[F.PLAN] < 6) line('Plan', L.PLANS[r[F.PLAN]]);
+      if (r[F.NOTE]) line('Note', r[F.NOTE]);
+      if (r[F.PDONE]) { line('Done', L.day(r[F.PDONE])); line('Score before', r[P.WAS] == null ? '' : r[P.WAS]); }
       if (linked()) {
         var days = periodLabel().replace(/^L/, 'l');
         function known(v) { return v == null ? '' : v; }

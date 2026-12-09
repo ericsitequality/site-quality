@@ -21,6 +21,8 @@
  * sign of visits. They say when and on which page, never who.
  * esq_out lists the pages the person excluded (right-click, "Exclude"): they are still measured, but count towards
  * nothing. A page is named by its key, so it stays excluded when its address changes.
+ * esq_plan holds what the person plans to do with a page (right-click, "Plan"), their note on it, and what came
+ * of it: the day it was marked done and the score the page had then. It changes nothing about the page itself.
  * There is no table of visits and no table of visitors.
  */
 
@@ -229,5 +231,22 @@ function erics_site_quality_schema($prefix, $charset_collate)
         . "  PRIMARY KEY  (uh)\n"
         . ") {$charset_collate};";
 
-    return array($daily, $urls, $pages, $sums, $search, $site, $live, $out);
+    // What the person plans to do with a page: plan (see erics_site_quality_plans(); 6 is a note with no plan),
+    // their note, when it was set, when it was marked done (0 while it is not), and the page's score on that day,
+    // from all visits (was) and from Google's (gwas). pid and path say which page it was, for a page that is no
+    // longer in the summary (removed, merged into another).
+    $plan = "CREATE TABLE {$prefix}esq_plan (\n"
+        . "  uh binary(16) NOT NULL,\n"
+        . "  pid bigint unsigned NOT NULL DEFAULT 0,\n"
+        . "  path varchar(512) NOT NULL DEFAULT '',\n"
+        . "  plan tinyint unsigned NOT NULL DEFAULT 0,\n"
+        . "  note varchar(190) NOT NULL DEFAULT '',\n"
+        . "  at int unsigned NOT NULL DEFAULT 0,\n"
+        . "  done int unsigned NOT NULL DEFAULT 0,\n"
+        . "  was tinyint unsigned DEFAULT NULL,\n"
+        . "  gwas tinyint unsigned DEFAULT NULL,\n"
+        . "  PRIMARY KEY  (uh)\n"
+        . ") {$charset_collate};";
+
+    return array($daily, $urls, $pages, $sums, $search, $site, $live, $out, $plan);
 }

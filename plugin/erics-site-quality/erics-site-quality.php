@@ -5,7 +5,7 @@
  * Author: Eric Lancheres
  * Author URI: https://ericsitequality.com/
  * Description: Measures how long real people stay on each page. No cookies, no visitor IDs.
- * Version: 0.17.11
+ * Version: 0.18.0
  * Requires at least: 6.0
  * Requires PHP: 7.4
  * License: GPLv2 or later
@@ -18,7 +18,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('ERICS_SITE_QUALITY_VERSION', '0.17.11');
+define('ERICS_SITE_QUALITY_VERSION', '0.18.0');
 define('ERICS_SITE_QUALITY_FILE', __FILE__);
 
 require_once __DIR__ . '/inc/schema.php';
