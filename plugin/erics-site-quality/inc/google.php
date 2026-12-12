@@ -111,6 +111,8 @@ function erics_site_quality_google_finish(array $post)
     if (!is_array($data) || empty($data['refresh']) || empty($data['property'])) {
         return 'google';
     }
+    erics_site_quality_compete_clear();
+    erics_site_quality_coverage_clear();
     erics_site_quality_google_save(array(
         'refresh'  => (string) $data['refresh'],
         'access'   => (string) ($data['access'] ?? ''),
@@ -198,6 +200,8 @@ function erics_site_quality_google_token()
     if (($data['error'] ?? '') === 'gone') {
         // The access was removed at Google. Nothing here works any more, so the site forgets it.
         delete_option('erics_site_quality_google');
+        erics_site_quality_compete_clear();
+        erics_site_quality_coverage_clear();
         return new WP_Error('esq_not_connected', 'access removed at Google');
     }
     return new WP_Error('esq_google', 'could not renew the key');
@@ -228,7 +232,11 @@ function erics_site_quality_google_call($url, ?array $body = null)
     if ($status !== 200) {
         return new WP_Error('esq_google_' . $status, (string) ($data['error']['message'] ?? 'Google answered ' . $status));
     }
-    return is_array($data) ? $data : array();
+    // A damaged 200 response must never be mistaken for a successful empty report.
+    if (!is_array($data) || isset($data['error']) || substr(ltrim((string) wp_remote_retrieve_body($answer)), 0, 1) !== '{') {
+        return new WP_Error('esq_google_response', 'Google returned an unreadable report.');
+    }
+    return $data;
 }
 
 /** Ends the link: tells Google to cancel the keys, then forgets them here. */
@@ -241,6 +249,8 @@ function erics_site_quality_google_disconnect()
     }
     delete_option('erics_site_quality_google');
     wp_unschedule_hook('erics_site_quality_google_more');
+    erics_site_quality_compete_clear();
+    erics_site_quality_coverage_clear();
 }
 
 /** What the screen needs to draw the button. */
@@ -255,6 +265,11 @@ function erics_site_quality_google_status()
         && (string) ($state['period'] ?? '') === erics_site_quality_span()['key'];
     $fetched = $mine && !empty($state['end']);
     return array(
+        'paused'    => $g && (bool) get_transient('erics_site_quality_analytics_pause'),
+        'daily'     => $fetched && !empty($state['daily']),
+        'reported'  => $fetched ? (int) ($state['pages'] ?? 0) : 0,
+        'limited'   => $fetched ? (int) ($state['limited'] ?? 0) : 0,
+        'yearLimited' => (int) ($state['year_limited'] ?? 0),
         'offered'   => erics_site_quality_connect_base() !== '',
         'connected' => (bool) $g,
         'property'  => $g ? (string) $g['property'] : '',

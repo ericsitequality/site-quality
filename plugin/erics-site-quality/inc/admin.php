@@ -82,13 +82,25 @@ add_action('admin_enqueue_scripts', function ($hook) {
     $dir = dirname(__DIR__);
     $url = plugins_url('assets/', ERICS_SITE_QUALITY_FILE);
     wp_enqueue_style('erics-site-quality', $url . 'browser.css', array(), (string) filemtime($dir . '/assets/browser.css'));
+    if (isset($_GET['view']) && in_array($_GET['view'], array('competing', 'updates'), true)) {
+        $script = $_GET['view'] === 'updates' ? 'updates.js' : 'competing.js';
+        $handle = 'erics-site-quality-' . $_GET['view'];
+        // Render independently. Even the initial document must not fetch the full address book.
+        wp_enqueue_script($handle, $url . $script, array(), (string) filemtime($dir . '/assets/' . $script), true);
+        wp_add_inline_script($handle, 'window.__esqAdmin=' . wp_json_encode(array(
+            'ajax' => admin_url('admin-ajax.php'), 'nonce' => wp_create_nonce('erics_site_quality'),
+            'origin' => erics_site_quality_origin(), 'back' => erics_site_quality_screen_url(),
+        ), JSON_HEX_TAG) . ';', 'before');
+        return;
+    }
     wp_enqueue_script('erics-site-quality-list', $url . 'list.js', array(), (string) filemtime($dir . '/assets/list.js'), true);
     wp_enqueue_script('erics-site-quality', $url . 'browser.js', array('erics-site-quality-list'), (string) filemtime($dir . '/assets/browser.js'), true);
     global $wpdb;
     // Up to 2,000 addresses travel with the screen itself, so it opens with its list already there.
-    // A larger site's list is fetched right after, in one answer.
-    $few = (int) $wpdb->get_var('SELECT COUNT(*) FROM ' . erics_site_quality_pages_table($wpdb)) <= 2000;
+    $few = !erics_site_quality_paged($wpdb);
     wp_add_inline_script('erics-site-quality', 'window.__esqAdmin=' . wp_json_encode(array(
+        'updates' => add_query_arg('view', 'updates', erics_site_quality_screen_url()),
+        'competing' => add_query_arg('view', 'competing', erics_site_quality_screen_url()),
         'ajax'    => admin_url('admin-ajax.php'),
         'nonce'   => wp_create_nonce('erics_site_quality'),
         'site'    => trailingslashit(home_url()),
@@ -112,7 +124,9 @@ add_action('admin_enqueue_scripts', function ($hook) {
         // The same, for the line that recommends connecting Search Console.
         'console' => erics_site_quality_console_note(erics_site_quality_google_status()),
         'menu'    => erics_site_quality_menu_place(),
+        'storageWarning' => erics_site_quality_storage_warning(),
         'google'  => erics_site_quality_google_status() + array('note' => (string) get_transient('erics_site_quality_connect_note_' . get_current_user_id())),
+        'paged'   => !$few,
         'data'    => $few ? erics_site_quality_data($wpdb) : null,
         // Where the pane asks for one address over time: the light entrance when the host allows it.
         'fast'    => erics_site_quality_mode() === 'direct'
@@ -165,6 +179,28 @@ add_action('wp_ajax_erics_site_quality', function () {
         return isset($in[$key]) && is_scalar($in[$key]) ? substr((string) $in[$key], 0, 600) : '';
     };
     switch ($text('do')) {
+        case 'storage':
+            wp_send_json(erics_site_quality_storage_info($wpdb));
+            break;
+        case 'edit_history':
+            wp_send_json(erics_site_quality_edit_history($wpdb, (int) $text('pid')));
+            break;
+        case 'updates':
+            wp_send_json(erics_site_quality_edit_list($wpdb, (int) $text('offset')));
+            break;
+        case 'readers':
+            wp_send_json(erics_site_quality_reader_report($wpdb, (int) $text('pid'), $text('layout')));
+            break;
+        case 'compete_start':
+        case 'compete_clear':
+        case 'compete_list':
+        case 'compete_detail':
+        case 'compete_merge':
+            if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+                wp_send_json(array('error' => 'Use POST.'), 405);
+            }
+            wp_send_json(erics_site_quality_compete_request($text));
+            break;
         case 'refresh':
             if ($text('from') !== '' && $text('to') !== '') {
                 // A range of the person's own choosing. One that cannot be (it ends after today, begins before the
@@ -180,9 +216,10 @@ add_action('wp_ajax_erics_site_quality', function () {
                     delete_option('erics_site_quality_range');
                 }
             }
-            $state = erics_site_quality_refresh(6, $text('force') === '1');
+            $state = erics_site_quality_refresh(6, $text('force') === '1', true);
             $span = erics_site_quality_span();
             wp_send_json(array(
+                'paged'  => erics_site_quality_paged($wpdb),
                 'done'   => ($state['phase'] ?? '') === 'done' && !erics_site_quality_is_stale($state),
                 'share'  => round((float) $state['share'], 3),
                 // A summary for these days is already there and can be shown while a newer one is made.
@@ -192,6 +229,14 @@ add_action('wp_ajax_erics_site_quality', function () {
                 'span'   => $span['key'],
                 'num'    => (int) ($state['num'] ?? 0),
             ));
+            break;
+        case 'page':
+            $query = isset($in['query']) && is_string($in['query']) && strlen($in['query']) <= 16384 ? json_decode($in['query'], true) : null;
+            if (!is_array($query)) {
+                wp_send_json(array('error' => 'invalid_query'), 400);
+            }
+            $page = erics_site_quality_page($wpdb, $query);
+            wp_send_json($page, isset($page['error']) ? 500 : 200);
             break;
         case 'data':
             erics_site_quality_data_send($wpdb);
@@ -229,7 +274,9 @@ add_action('wp_ajax_erics_site_quality', function () {
         case 'google_work':
             $work = erics_site_quality_search_work(8);
             $status = erics_site_quality_google_status();
-            wp_send_json($work + array('days' => $status['days'], 'start' => $status['start'], 'end' => $status['end'], 'none' => $status['none']));
+            wp_send_json($work + array_intersect_key($status, array_flip(array(
+                'paused', 'daily', 'reported', 'limited', 'yearLimited', 'days', 'start', 'end', 'none',
+            ))));
             break;
         case 'connect':
             wp_send_json(array('url' => erics_site_quality_google_start()));
@@ -253,7 +300,11 @@ add_action('wp_ajax_erics_site_quality', function () {
             if (!is_array($items) || count($items) > 5000 || !in_array($text('what'), array('set', 'note', 'done', 'undone', 'clear'), true)) {
                 wp_send_json(array('error' => 'items'), 400);
             }
-            wp_send_json(array('ok' => true, 'n' => erics_site_quality_plan($wpdb, $items, $text('what'), $text('value'))));
+            $saved = erics_site_quality_plan($wpdb, $items, $text('what'), $text('value'));
+            if ($saved === false) {
+                wp_send_json(array('error' => 'plan_write'), 500);
+            }
+            wp_send_json(array('ok' => $saved > 0, 'n' => $saved));
             break;
         case 'manage':
             // Right-click on rows, "Manage page": set to draft, publish again, noindex, redirect and its removal. The posts by

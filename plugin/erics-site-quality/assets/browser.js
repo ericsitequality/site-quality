@@ -1,14 +1,20 @@
 // Site Quality: the URL browser.
 // One screen. A list (or a folder tree) of every address on the site, a pane for the selected one,
-// an overview and the whole site over time. Rows can be picked and copied, and a view saved as a file. The whole summary is in the browser (see list.js), so choosing a tab, searching, sorting,
-// opening a folder and picking an address never wait for the server. Rows are drawn only for the part of
-// the list that is on screen, so the list behaves the same with 300 addresses or 100,000.
-(function () {
+// an overview and the whole site over time. Large lists are searched and sorted in WordPress.
+// Only the visible rows of the current page need DOM elements.
+(function startBrowser() {
   'use strict';
 
   var cfg = window.__esqAdmin;
   var root = document.getElementById('esq');
   if (!cfg || !root) return;
+  if (cfg.demo && location.hash === '#competing') {
+    window.addEventListener('hashchange', startBrowser, {once: true});
+    return;
+  }
+  if (cfg.demo) window.addEventListener('hashchange', function () {
+    if (location.hash === '#competing') location.reload();
+  });
 
   var REASON = window.esqList.REASON;
   var REASON_COLOR = { 1: '#f46868', 2: '#e7ac68', 3: '#f4d168', 4: '#a9b6cc', 5: '#9f8fe0' };
@@ -17,7 +23,7 @@
   // "No Google visits" (1) is not among them: it says how well a page is found, not how good it is.
   function reasons() { return linked() ? [5, 2, 4] : [2, 4]; }
   function tabs() {
-    return [['all', 'All'], ['low', 'Low quality']].concat(reasons().map(function (k) { return ['r' + k, REASON[k]]; }), linked() ? [['dor', L.QUALITY[4]]] : [], [['nev', 'Not enough visits'], ['fair', 'Fair'], ['good', 'Good']], PLANNED.length ? [['plan', 'Planned']] : [], OUT.length ? [['out', 'Excluded']] : [], CHANGED.length ? [['mg', 'Changed']] : []);
+    return [['all', 'All'], ['low', 'Low quality']].concat(reasons().map(function (k) { return ['r' + k, REASON[k]]; }), linked() ? [['dor', L.QUALITY[4]]] : [], [['nev', 'Not enough visits'], ['fair', 'Fair'], ['good', 'Good']], tally('plan') ? [['plan', 'Planned']] : [], tally('out') ? [['out', 'Excluded']] : [], tally('mg') ? [['mg', 'Changed']] : []);
   }
   // How many of a folder's addresses carry a reason (see list.js for where each sits).
   function inFolder(st, k) { return k === 5 ? st[8] : st[k + 1]; }
@@ -27,6 +33,7 @@
     indexed: ['Indexed', 58], impressions: ['Impressions', 78, 1], clicks: ['Clicks', 52, 1],
     visits: ['Human visits', 92, 1], google: ['From Google', 90, 1], time: ['Time on page', 86, 1],
     quick: ['Quick exits', 78, 1], went: ['Clicked through', 106, 1], end: ['Reached end', 86, 1], words: ['Words', 56, 1], published: ['Published', 63, 1],
+    prior: ['Before', 55], after: ['After', 52], delta: ['Change', 62], clickDelta: ['Clicks Δ', 65],
     plan: ['Plan', 70], before: ['Before', 50], done: ['Done', 82]
   };
   // What each heading of the list and each line of the big graph stands for: shown under it while the pointer rests there.
@@ -40,7 +47,14 @@
     clicks: 'Clicks from Google search (Search Console)',
     visits: 'Visits by people, bots left out',
     google: 'Visits by people who came from Google. Google\u2019s own bot is not counted.',
-    time: 'The middle visit: half stayed longer, half less',
+    time: 'Estimated middle visit. Half stayed longer, half less.',
+    prior: 'Score in the 28 full days before the work',
+    after: 'Score in the next 28 full days. Both periods exclude the day of the change.',
+    delta: 'Score change in points. Each period needs five timed visits.',
+    clickDelta: 'Change in Search Console clicks across the same two periods',
+    before: 'Score saved before the change',
+    plan: 'What you plan to do with this page',
+    done: 'Day the plan was marked done',
     quick: 'Visits that left in under 15 seconds without clicking through',
     went: 'Visits that ended with a click on a link to another page',
     end: 'Visits where the end of the article came on screen',
@@ -56,7 +70,7 @@
   function cols() {
     // A page's plan has its column beside Status once any page has one. Under "Planned" it sits with the score
     // the page had when the plan was marked done, and the day that was.
-    var own = S.tab === 'plan' ? ['before', 'plan', 'done', 'reason'] : PLANNED.length ? ['reason', 'plan'] : ['reason'];
+    var own = S.tab === 'plan' ? ['plan', 'done', 'prior', 'after', 'delta'].concat(linked() ? ['clickDelta'] : [], ['reason']) : tally('plan') ? ['reason', 'plan'] : ['reason'];
     return ['address', 'quality', 'score'].concat(own, linked() ? ['indexed', 'impressions', 'clicks'] : [], ['visits', 'google', 'time', 'quick', 'went', 'end', 'words', 'published']);
   }
   // Whose figures a column holds: Google's own, what this site measured, or facts about the page itself.
@@ -78,7 +92,7 @@
   function dayAfter(s, n) { return new Date((dayNumber(s) + n) * 86400000).toISOString().slice(0, 10); }
   // The grid's column widths, and the width below which the list scrolls sideways instead of squeezing the address.
   function sizeGrid() {
-    var tree = S.view === 'tree', number = tree ? 0 : (totalRows >= 10000 ? 54 : 36);
+    var tree = S.view === 'tree', number = tree ? 0 : ((about.page ? about.page.total : totalRows) >= 10000 ? 54 : 36);
     var parts = number ? [(number + 6) + 'px'] : [], min = 6 + (tree ? 4 : 0) + (number ? number + 6 : 0);
     cols().forEach(function (k) {
       // Every cell carries 3 pixels of space on each side; a group's first and last cells carry 5 more on the outside.
@@ -112,7 +126,7 @@
   // google: the measured figures and the verdicts are those of the visits that came from Google alone.
   // range: first and last day of a range the person chose themselves; null while the figures are those of the last "period" days.
   // time: the big graph of the site's quality over time is shown where the list and the bottom pane are.
-  var S = { tab: 'all', view: 'list', q: '', sort: 'visits', order: 'desc', period: cfg.period, range: cfg.range || null, sel: null, selIndex: -1, dtab: 0, google: false, time: false, conds: [] };
+  var S = { stage: '', tab: 'all', view: 'list', q: '', sort: 'visits', order: 'desc', period: cfg.period, range: cfg.range || null, sel: null, selIndex: -1, dtab: 0, google: false, time: false, conds: [] };
   var timedNow = {};           // timed visits of pages the live sign brought news of, by address: [all, from Google]
   // Rows picked for copying or for a file, by address, and how many. anchor: the row a run of rows is picked from.
   var picked = {}, pickedN = 0, anchor = -1;
@@ -166,6 +180,35 @@
   function noidxFrom(ids) { NOIDX = {}; (ids || []).forEach(function (id) { NOIDX[id] = true; }); }
   var about = {}, said = [];   // facts about the summary as a whole; what Google says about a page's place in its index
   var counts = null, folders = [];
+  var pageNumber = 1, pageKey = '', pageRows = null, pendingKey = '', pageProblem = false;
+  function paged() { return !!cfg.paged && S.view === 'list'; }
+  function tally(tab) {
+    return counts ? counts[tab] : 0;
+  }
+  function pageQuery() {
+    var filters = [];
+    S.conds.forEach(function (c) {
+      if (L.said(c)) filters.push([c.f, c.op].concat(L.typed(c.f, c.t)));
+    });
+    return { tab: S.tab, q: S.q, sort: S.sort, order: S.order, google: S.google, filters: filters };
+  }
+  function queryKey() {
+    // Planned and Changed fetch just their work queue. Comparisons still run locally.
+    return JSON.stringify(/^(plan|mg)$/.test(S.tab) ? [S.tab, S.google] : pageQuery());
+  }
+  function pager() {
+    var p = about.page;
+    if (pageProblem) return '<button type="button" data-page="retry">Retry loading URLs</button>';
+    if (!p || !paged()) return '';
+    var last = Math.max(1, Math.ceil(p.total / p.size));
+    function turn(to, text, label) {
+      return '<button type="button" data-page="' + to + '" aria-label="' + label + '"' +
+        (to < 1 || to > last ? ' disabled' : '') + '>' + text + '</button>';
+    }
+    return '<span class="esq-pages"><span>' + (p.total ? num(p.offset + 1) + '–' + num(p.offset + VIEW.length) + ' of ' : '') + num(p.total) + '</span>' +
+      (last > 1 ? turn(p.page - 1, '‹', 'Previous page') + '<input type="number" min="1" max="' + last + '" value="' + p.page +
+      '" aria-label="Go to page"> / ' + num(last) + turn(p.page + 1, '›', 'Next page') : '') + '</span>';
+  }
   var VIEW = [];               // the rows of the current tab, search and sort, in the order shown
   var nodes = {};              // the folders of the current view, for the tree
   var open = {};               // folders opened in the tree, by prefix
@@ -235,7 +278,7 @@
           '<i class="tr"></i><b style="left:0%"></b><b style="left:25%"></b><b class="mid" style="left:50%"></b><b style="left:75%"></b><b style="left:100%"></b><em></em></div></div>' +
         '<div class="esq-google"></div>' +
         '<div class="esq-collect off"><i aria-hidden="true"></i>Collecting<span class="esq-lately" role="status"></span></div>' +
-        '<button type="button" class="esq-gear" data-settings="1" aria-haspopup="dialog" aria-label="Settings" title="Settings">' + icon(I.gear, 19, 'currentColor', 1.8) + '</button>' +
+        '<button type="button" class="esq-gear' + (cfg.storageWarning ? ' esq-storage-warn' : '') + '" data-settings="1" aria-haspopup="dialog" aria-label="Settings" title="' + (cfg.storageWarning ? 'Settings · Check storage' : 'Settings') + '">' + icon(I.gear, 19, 'currentColor', 1.8) + '</button>' +
         '<div class="esq-progress"></div>' +
       '</header>' +
       // A new install only, each until closed. First: pages a cache saved before the install carry no measuring
@@ -249,15 +292,23 @@
           '<button type="button" class="quiet" data-console="later">Not now</button>' +
           '<button type="button" data-console="connect">Connect Search Console</button></div>' : '') +
       '</div>' : '') +
-      // After the tabs, and outside the part that scrolls when they do not all fit: the way to the big graph.
-      '<div class="esq-tabrow"><div class="esq-tabs" role="tablist" aria-label="View"></div>' +
-        '<button type="button" class="esq-tab esq-graphs" data-go="time" aria-pressed="false">Graphs</button>' +
+      '<div class="esq-tabrow">' +
+        '<div class="esq-viewnav"><div class="esq-tabs" role="tablist" aria-label="View"></div>' +
+          '<details class="esq-nav esq-more" hidden><summary>More' + icon(I.down, 14) + '</summary><div></div></details>' +
+          '<details class="esq-nav esq-reports"><summary>Reports' + icon(I.down, 14) + '</summary><div>' +
+            (cfg.updates ? '<a href="' + esc(cfg.updates) + '">Article updates</a>' : '') +
+            '<a href="' + esc(cfg.competing || '#competing') + '">Competing pages</a>' +
+          '</div></details>' +
+          '<button type="button" class="esq-tab esq-graphs" data-go="time" aria-pressed="false">Graphs</button>' +
+        '</div>' +
         '<button type="button" class="esq-sidebtn" data-toggle="side">' + icon(I.side, 16) + '</button></div>' +
       '<div class="esq-main"><div class="esq-cols">' +
         '<div class="esq-left">' +
           '<section class="esq-card esq-urls" aria-label="URLs">' +
             '<div class="esq-bar">' +
               '<button type="button" class="esq-tool" data-menu="reason" aria-haspopup="listbox">' + icon(I.filter, 14, '#757e93') + '<span></span>' + icon(I.down, 14, '#757e93') + '</button>' +
+              '<div class="esq-seg esq-stages" role="group" aria-label="Plan status"><button data-stage="" type="button">All</button><button data-stage="open" type="button">Open</button><button data-stage="done" type="button">Done</button></div>' +
+              '<button type="button" class="esq-tool esq-impact" data-impact="1" title="Rank by visits from Google times the gap to 100">Highest impact</button>' +
               '<button type="button" class="esq-tool esq-filter" data-filter="1" aria-haspopup="dialog">' + icon(I.lines, 14, 'currentColor', 2.2) + 'Filter<b></b></button>' +
               '<div class="esq-views" role="group" aria-label="View as">' +
                 '<button type="button" data-view="list" aria-label="List">' + icon(I.list, 15) + '</button>' +
@@ -285,7 +336,7 @@
       '</div></div>';
 
     root.classList.toggle('esq-has-cache', !!root.querySelector('.esq-notes'));
-    ['head', 'tabs', 'grid', 'band', 'gh', 'space', 'rows', 'foot', 'dtabs', 'dbody', 'over', 'trend', 'why', 'progress', 'collect', 'google', 'left', 'right', 'cols', 'detail', 'sidebtn', 'picked', 'lately', 'score', 'big', 'conds', 'filter', 'graphs'].forEach(function (k) {
+    ['head', 'viewnav', 'tabs', 'more', 'reports', 'grid', 'band', 'gh', 'space', 'rows', 'foot', 'dtabs', 'dbody', 'over', 'trend', 'why', 'progress', 'collect', 'google', 'left', 'right', 'cols', 'detail', 'sidebtn', 'picked', 'lately', 'score', 'big', 'conds', 'filter', 'graphs'].forEach(function (k) {
       el[k] = root.querySelector('.esq-' + k);
     });
     el.trend.style.display = 'none';   // shown once there is something measured to draw
@@ -298,25 +349,105 @@
 
   // The tab that is open. While the big graph is shown, none is.
   function onTab(tab) { return !S.time && S.tab === tab; }
+  // Keep label and count together. Measure the actual font, counts and available WordPress
+  // content width. The reason filters are also available from the toolbar, so move those first.
+  function fitTabs() {
+    var buttons = Array.from(el.tabs.children);
+    if (!buttons.length) return;
+    el.more.hidden = false;
+    buttons.forEach(function (b) { b.hidden = false; });
+    // Reports and Graphs always stay on the row, even when URL filters move into More.
+    var room = el.viewnav.getBoundingClientRect().width - el.reports.getBoundingClientRect().width
+      - el.graphs.getBoundingClientRect().width - 1;
+    var width = el.tabs.getBoundingClientRect().width;
+    var moreWidth = el.more.getBoundingClientRect().width;
+    var priority = ['r4', 'r2', 'r5', 'dor', 'nev', 'fair', 'good', 'out', 'plan', 'low', 'all', 'mg'];
+    var choices = buttons.map(function (b) {
+      return { button: b, size: b.getBoundingClientRect().width,
+        rank: b.classList.contains('on') ? priority.length : priority.indexOf(b.dataset.tab) };
+    });
+    if (width > room) {
+      choices.sort(function (a, b) { return a.rank - b.rank; });
+      for (var i = 0; i < choices.length && width + moreWidth > room; i++) {
+        choices[i].button.hidden = true;
+        width -= choices[i].size;
+      }
+    }
+    var overflow = buttons.filter(function (b) { return b.hidden; });
+    el.more.hidden = !overflow.length;
+    if (!overflow.length) el.more.open = false;
+    el.more.classList.toggle('on', overflow.some(function (b) { return b.classList.contains('on'); }));
+    var list = el.more.querySelector('div');
+    var html = overflow.map(function (b) {
+      return '<button type="button" data-tab="' + b.dataset.tab + '"' + (b.classList.contains('on') ? ' class="on"' : '') + '>' + b.innerHTML + '</button>';
+    }).join('');
+    if (list.innerHTML !== html) list.innerHTML = html;
+    placeNav(el.more);
+    placeNav(el.reports);
+  }
+
+  // Match the toolbar menus' left edge, flipping at the dashboard boundary.
+  function placeNav(nav) {
+    if (!nav.open) return;
+    var popup = nav.querySelector('div'), box = nav.getBoundingClientRect();
+    var bounds = root.getBoundingClientRect(), width = popup.offsetWidth;
+    var left = box.left + width <= bounds.right - 6 ? box.left : box.right - width;
+    popup.style.left = (Math.max(bounds.left + 6, left) - box.left) + 'px';
+  }
+
+  function wireNav() {
+    var menus = [el.more, el.reports];
+    document.addEventListener('click', function (e) {
+      menus.forEach(function (nav) {
+        if (!nav.open || nav.querySelector('summary').contains(e.target)) return;
+        if (nav.contains(e.target)) nav.querySelector('summary').focus();
+        nav.open = false;
+      });
+    }, true);
+    document.addEventListener('keydown', function (e) {
+      if (e.key !== 'Escape') return;
+      menus.forEach(function (nav) {
+        if (!nav.open) return;
+        nav.open = false;
+        nav.querySelector('summary').focus();
+      });
+    });
+    menus.forEach(function (nav) {
+      nav.addEventListener('toggle', function () { placeNav(nav); });
+      nav.addEventListener('focusout', function (e) {
+        if (e.relatedTarget && !nav.contains(e.relatedTarget)) nav.open = false;
+      });
+    });
+    if (window.ResizeObserver) new ResizeObserver(fitTabs).observe(el.viewnav);
+    else window.addEventListener('resize', fitTabs);
+    if (document.fonts) document.fonts.ready.then(fitTabs);
+  }
+
   function drawTabs() {
     el.tabs.innerHTML = tabs().map(function (t) {
       return '<button type="button" role="tab" class="esq-tab' + (onTab(t[0]) ? ' on' : '') + '" aria-selected="' + onTab(t[0]) + '" data-tab="' + t[0] + '">' + t[1] + ' <span>' + (counts ? num(counts[t[0]]) : '') + '</span></button>';
     }).join('');
     el.graphs.classList.toggle('on', !!S.time);
     el.graphs.setAttribute('aria-pressed', !!S.time);
+    fitTabs();
     el.reason.textContent = /^r[1245]$/.test(S.tab) ? REASON[S.tab.charAt(1)] : 'All reasons';
+    var planned = S.tab === 'plan';
+    root.querySelector('.esq-stages').style.display = planned ? '' : 'none';
+    root.querySelector('[data-menu="reason"]').style.display = planned ? 'none' : '';
+    root.querySelector('.esq-impact').style.display = planned || S.tab === 'mg' ? 'none' : '';
+    root.querySelector('.esq-impact').setAttribute('aria-pressed', S.sort === 'impact');
     el.period.textContent = periodLabel();
     Array.prototype.forEach.call(root.querySelectorAll('.esq-views button'), function (b) {
       b.classList.toggle('on', b.getAttribute('data-view') === S.view);
       b.setAttribute('aria-pressed', b.getAttribute('data-view') === S.view);
     });
-    Array.prototype.forEach.call(root.querySelectorAll('.esq-seg button'), function (b) {
-      var on = (b.getAttribute('data-visits') === 'google') === S.google;
+    Array.prototype.forEach.call(root.querySelectorAll('[data-visits],[data-stage]'), function (b) {
+      var on = b.hasAttribute('data-stage') ? S.stage === b.getAttribute('data-stage') : (b.getAttribute('data-visits') === 'google') === S.google;
       b.classList.toggle('on', on);
       b.setAttribute('aria-pressed', on);
     });
     root.classList.toggle('esq-tree', S.view === 'tree');
-    root.classList.toggle('esq-wide-n', S.view === 'list' && totalRows >= 10000);
+    root.classList.toggle('esq-wide-n', S.view === 'list' && (about.page ? about.page.total : totalRows) >= 10000);
     sizeGrid();
   }
 
@@ -335,10 +466,19 @@
   // The days the measured figures cover. A site measured for less than the chosen period says for how long.
   function measuredDays() { return about.first && about.today ? dayNumber(about.today) - dayNumber(about.first) + 1 : 0; }
   function soFar(days) { return days + (days === 1 ? ' day' : ' days') + ' so far, since ' + shortDay(about.first); }
-  // The band above the headings is one line and names no days. The one thing it still says: a range so recent that Google has
-  // not finished counting any of its days, because the columns under it are empty then.
   function googleNote(g) {
+    if (g.daily && g.end && counts && counts.all && counts.reported != null) {
+      return Math.floor(1000 * counts.reported / counts.all) / 10 + '%';
+    }
     return !g.end && g.none && S.range ? 'No figures for these days yet' : '';
+  }
+  function coverageNote() {
+    var g = cfg.google;
+    if (!g || !g.daily || !counts || counts.reported == null) return '';
+    return 'Impressions reported for ' + num(counts.reported) + ' of ' + num(counts.all) + ' URLs<br>' +
+      num(counts.inspected) + ' URLs inspected<br>Blank figures mean no data returned.' +
+      (g.limited ? '<br>Daily limit reached on ' + num(g.limited) + (g.limited === 1 ? ' day' : ' days') : '') +
+      (g.yearLimited ? '<br>Annual report · ' + num(g.yearLimited) + ' days at limit' : '');
   }
 
   // While Google's figures are on their way (right after Connect, or after other days were chosen) the screen says
@@ -346,7 +486,8 @@
   // the line under the list says in words what is being fetched. null when Google's work is at rest.
   var fetching = null;   // {step: 'figures'} or {step: 'index', checked: 156, pages: 500}
   function fetchingText() {
-    if (!fetching) return '';
+    if (!fetching) return linked() && cfg.google.paused ? 'Search Console paused · will retry automatically' : '';
+    if (fetching.step === 'daily') return 'Search Console · ' + num(fetching.checked) + ' of ' + num(fetching.pages) + ' days';
     if (fetching.step === 'index') return 'Checking pages in Google\u2019s index: ' + num(fetching.checked || 0) + ' of ' + num(fetching.pages || 0);
     return 'Fetching clicks and impressions from Google';
   }
@@ -362,18 +503,26 @@
   // The line under the list: what Google is being asked, at the left, while it is; how many rows are listed.
   function drawFoot() {
     var words = fetchingText();
+    if (!words && S.tab === 'plan' && S.stage !== 'open') {
+      var totals = L.outcomes(PLANNED, resultOf, about.today || utcToday(), S.google);
+      var change = totals.after - totals.before;
+      words = '90 days · ' + num(totals.improved) + ' improved · ' + num(totals.declined) + ' declined · ' + num(totals.unchanged) + ' unchanged · ' + num(totals.waiting) + ' pending';
+      if (linked() && totals.pairs) words += ' · ' + (totals.before ? signed(Math.round(100 * change / totals.before)) + '%' : signed(change)) + ' Google clicks';
+    }
     el.foot.innerHTML = (words ? '<span class="esq-fetching" role="status">' + words + '</span>' : '') +
-      (DATA ? 'Filter total: <b>' + num(VIEW.length) + '</b> of ' + num(S.tab === 'out' ? OUT.length : S.tab === 'mg' ? CHANGED.length : S.tab === 'plan' ? PLANNED.length : counts.all) : '');
+      (pageProblem || paged() && about.page ? pager() : DATA ? 'Filter total: <b>' + num(VIEW.length) + '</b> of ' + num(S.tab === 'out' ? OUT.length : S.tab === 'mg' ? CHANGED.length : S.tab === 'plan' ? PLANNED.length : counts.all) : '');
   }
 
   function drawHead() {
     var list = cols(), g = cfg.google || {};
-    el.band.innerHTML = '<span style="grid-column:span ' + (S.view === 'tree' ? 1 : 2) + '"></span><span style="grid-column:span ' + (list.indexOf(linked() ? 'indexed' : 'visits') - 1) + '"></span>' +
+    el.band.innerHTML = '<span style="grid-column:span ' + (S.view === 'tree' ? 1 : 2) + '"></span>' +
+      (S.tab === 'plan' ? '<span style="grid-column:span 4"></span><div class="esq-window" style="grid-column:span ' + (linked() ? 4 : 3) + '"><b>28 days before &amp; after</b></div><span></span>' :
+        '<span style="grid-column:span ' + (list.indexOf(linked() ? 'indexed' : 'visits') - 1) + '"></span>') +
       GROUPS.map(function (grp) {
         var n = grp[2].filter(function (k) { return list.indexOf(k) >= 0; }).length;
         if (!n) return '';
         var when = grp[0] === 'g' ? googleNote(g) : '';
-        return '<div class="in-' + grp[0] + (grp[0] === 'g' && fetching ? ' busy' : '') + '" style="grid-column:span ' + n + '"><b>' + (grp[3] ? icon(I[grp[3]], 12, 'currentColor', 2.6) : '') + grp[1] + '</b>' + (when ? '<span>' + when + '</span>' : '') +
+        return '<div class="in-' + grp[0] + (grp[0] === 'g' && fetching ? ' busy' : '') + '" style="grid-column:span ' + n + '"><b>' + (grp[3] ? icon(I[grp[3]], 12, 'currentColor', 2.6) : '') + grp[1] + '</b>' + (when ? '<span title="' + esc(coverageNote().replace(/<br>/g, ' · ')) + '">' + when + '</span>' : '') +
           (grp[0] === 'm' ? (S.google ? '<i class="esq-gpill">Google visits only</i>' : '<em class="esq-latest"></em>') : '') + '</div>';
       }).join('');
     el.gh.innerHTML = (S.view === 'tree' ? '' : '<span class="r">#</span>') + list.map(function (k) {
@@ -387,6 +536,8 @@
   }
 
   // One cell of a page's row. What sits where in r is named in list.js.
+  function resultOf(r) { return r[F.PDONE] && about.results ? about.results[pkey(r)] : null; }
+  function signed(n) { return n == null ? '—' : (n > 0 ? '+' : '') + num(n); }
   function cell(k, r) {
     var m = mark(k);
     switch (k) {
@@ -413,6 +564,12 @@
       case 'words': return '<span class="r dim">' + num(r[F.WORDS]) + '</span>';
       // The plan in a word; the note shows while the pointer rests on it.
       case 'plan': return r[F.PLAN] ? '<span class="w" title="' + esc(r[F.NOTE] || '') + '">' + L.PLANS[r[F.PLAN]] + '</span>' : '<span></span>';
+      case 'prior': case 'after': case 'delta': case 'clickDelta':
+        var result = resultOf(r), val = L.comparison(result, S.google)[k];
+        if (!r[F.PDONE]) return '<span></span>';
+        if (val == null) return '<span class="dim" title="' + (!result || !result.after ? 'Waiting for the full comparison period' : k === 'clickDelta' ? 'No paired Search Console figures' : 'Insufficient measurement history or visits') + '">—</span>';
+        if (k === 'prior' || k === 'after') return '<span class="sc">' + scoreHtml(val, null) + '</span>';
+        return '<span class="esq-delta ' + (val > 0 ? 'up' : val < 0 ? 'down' : '') + '">' + signed(val) + '</span>';
       case 'before': return '<span class="sc">' + scoreHtml(r[P.WAS], null) + '</span>';
       case 'done': return '<span class="dim">' + doneText(r[F.PDONE]) + '</span>';
       case 'published': return '<span class="r dim">' + year(r) + '</span>';
@@ -544,12 +701,13 @@
     }
     var r = s.rows[i - s.start], path = r[F.PATH];
     var selected = S.sel === path;
+    var actions = '<button class="esq-rowmenu" type="button" aria-label="Actions for ' + esc(path) + '" aria-haspopup="listbox" data-actions="1">•••</button>';
     if (S.view === 'tree') {
       return '<div class="esq-row' + (selected ? ' sel' : '') + (picked[path] ? ' pick' : '') + (hot[path] ? ' hot' : '') + '" data-i="' + i + '">' +
-        '<span class="t" style="padding-left:' + (s.level * 18 + 3) + 'px"><span class="gap"></span>' + icon(I.file, 14, '#8b96ac', 1.8) + '<b title="' + esc(path) + '">' + esc(lastPart(path)) + '</b></span>' + pageCells(r) + '</div>';
+        '<span class="t" style="padding-left:' + (s.level * 18 + 3) + 'px"><span class="gap"></span>' + icon(I.file, 14, '#8b96ac', 1.8) + '<b title="' + esc(path) + '">' + esc(lastPart(path)) + '</b>' + actions + '</span>' + pageCells(r) + '</div>';
     }
     return '<div class="esq-row' + (selected ? ' sel' : '') + (picked[path] ? ' pick' : '') + (hot[path] ? ' hot' : '') + '" data-i="' + i + '">' +
-      '<span class="n">' + num(i + 1) + '</span><span class="a" title="' + esc(path) + '">' + esc(path) + '</span>' + pageCells(r) + '</div>';
+      '<span class="n">' + num(i + 1 + (about.page ? about.page.offset : 0)) + '</span><span class="a" title="' + esc(path) + '">' + esc(path) + actions + '</span>' + pageCells(r) + '</div>';
   }
 
   // ---------- which rows exist: one run of pages for the list, folders and runs of pages for the tree
@@ -575,7 +733,7 @@
     else walk('/', 0);
     totalRows = at;
     el.space.style.height = (totalRows * ROW) + 'px';
-    root.classList.toggle('esq-wide-n', S.view === 'list' && totalRows >= 10000);
+    root.classList.toggle('esq-wide-n', S.view === 'list' && (about.page ? about.page.total : totalRows) >= 10000);
     sizeGrid();
   }
 
@@ -609,8 +767,10 @@
     if (S.tab === 'r1') S.tab = 'dor';
     S.time = h.get('time') === '1';
     root.classList.toggle('esq-time', S.time);
-    if (view === 'list' || view === 'tree') S.view = view;
-    if (COL[sort]) S.sort = sort;
+    if (view === 'list' || (view === 'tree' && !cfg.paged)) S.view = view;
+    pageNumber = Math.max(1, parseInt(h.get('page'), 10) || 1);
+    if (COL[sort] || sort === 'impact') S.sort = sort;
+    if (/^(open|done)$/.test(h.get('stage'))) S.stage = h.get('stage');
     if (order === 'asc' || order === 'desc') S.order = order;
     if (h.get('q')) { S.q = h.get('q').slice(0, 200); el.search.value = S.q; }
     S.conds = L.condsFrom((h.get('f') || '').slice(0, 600));
@@ -622,6 +782,8 @@
   function writeAddress() {
     var h = new URLSearchParams();
     h.set('tab', S.tab); h.set('view', S.view); h.set('sort', S.sort); h.set('order', S.order);
+    if (S.tab === 'plan' && S.stage) h.set('stage', S.stage);
+    if (paged() && pageNumber > 1) h.set('page', pageNumber);
     if (S.q) h.set('q', S.q);
     if (L.condsText(S.conds)) h.set('f', L.condsText(S.conds));
     if (S.google) h.set('g', '1');
@@ -636,12 +798,23 @@
   // Works out the current view from the rows in hand and draws it. Nothing here waits for the server.
   function show(keepScroll) {
     // "Excluded" lists the pages that count towards nothing; it is there only while there are any.
-    if (DATA && S.tab === 'out' && !OUT.length) S.tab = 'all';
+    if (DATA && S.tab === 'out' && !tally('out')) S.tab = 'all';
     if (S.tab === 'dor' && !linked()) S.tab = 'all';
-    if (DATA && S.tab === 'mg' && !CHANGED.length) S.tab = 'all';
-    if (DATA && S.tab === 'plan' && !PLANNED.length) S.tab = 'all';
+    if (DATA && S.tab === 'mg' && !tally('mg')) S.tab = 'all';
+    if (DATA && S.tab === 'plan' && !tally('plan')) S.tab = 'all';
+    if ((S.tab !== 'plan' && /^(prior|after|delta|clickDelta)$/.test(S.sort)) || (S.sort === 'impact' && (S.tab === 'plan' || S.tab === 'mg'))) {
+      S.sort = 'visits'; S.order = 'desc';
+    }
+    if (DATA && paged()) {
+      var key = queryKey();
+      if (pendingKey && pendingKey !== key) { fetches++; pendingKey = ''; root.classList.remove('esq-loading-page'); }
+      if (key !== pageKey) {
+        if (pendingKey !== key) { pageNumber = 1; fetchData(false); }
+        return;
+      }
+    }
     wantTitles();
-    VIEW = DATA ? L.view(S.tab === 'out' ? OUT : S.tab === 'mg' ? CHANGED : S.tab === 'plan' ? PLANNED : DATA, S.tab, S.q, S.sort, S.order, S.google, L.matcher(S.conds, S.google, TITLES), statusSort) : [];
+    VIEW = paged() && pageRows ? pageRows : DATA ? L.view(S.tab === 'out' ? OUT : S.tab === 'mg' ? CHANGED : S.tab === 'plan' ? L.planView(PLANNED, S.stage) : DATA, S.tab, S.q, S.sort, S.order, S.google, L.matcher(S.conds, S.google, TITLES), statusSort, resultOf) : [];
     drawConds();
     nodes = DATA && S.view === 'tree' ? L.tree(VIEW, S.google) : {};
     drawTabs();
@@ -674,6 +847,12 @@
   // Takes a summary from the server: every address, plus what is known about the summary as a whole.
   function use(a, keepScroll) {
     about = a.about || {};
+    pageRows = about.page ? a.rows.slice() : null;
+    if (paged()) {
+      pageNumber = about.page ? about.page.page : 1;
+      TITLES = {};
+      (about.titles || []).forEach(function (pair) { TITLES[pair[0]] = String(pair[1]).toLowerCase(); });
+    }
     said = about.said || [];
     ALL = L.prepare(a.rows || []);
     if (pickedN) {
@@ -749,6 +928,7 @@
       return L.plan(rowOf(key) || apart[key] || (apart[key] = blankRow(p.pid, p.path)), p.v);
     });
     counts.plan = PLANNED.length;
+    if (about.counts) counts = about.counts;
   }
 
   // ---------- "Plan": what the person means to do with a page, their note on it, and the plan marked done.
@@ -777,7 +957,15 @@
   function planAsk(what, rows, at) {
     if (what === 'note') { noteBox(rows[0], at); return; }
     if (what.slice(0, 4) === 'set-') setPlan('set', rows.filter(function (r) { return !r[F.PDONE]; }), Number(what.slice(4)), at);
-    else if (what === 'done') setPlan('done', rows.filter(function (r) { return r[F.PLAN] && !r[F.PDONE]; }), null, at);
+    else if (what === 'done') {
+      var todo = rows.filter(function (r) { return r[F.PLAN] && !r[F.PDONE]; });
+      var need = todo.filter(function (r) {
+        var saved = about.results && about.results[pkey(r)];
+        return (r[F.PLAN] === 2 || r[F.PLAN] === 3) && !goesOn(r) && !(saved && saved.targetId);
+      });
+      if (need.length) pickTarget(todo, at, function (id) { setPlan('done', todo, id, at); });
+      else setPlan('done', todo, null, at);
+    }
     else if (what === 'undone') setPlan('undone', rows.filter(function (r) { return r[F.PDONE]; }), null, at);
     else if (what === 'clear') setPlan('clear', rows.filter(function (r) { return r[F.PLAN]; }), null, at);
   }
@@ -801,7 +989,7 @@
   // Does it. The screen follows at once; the server is told behind it, 2,000 pages a call, one change after the
   // other in the order they were made. what: 'set' (value is the plan), 'note' (value is the note), 'done',
   // 'undone', 'clear'.
-  var planLine = Promise.resolve(), planSends = 0;
+  var planLine = Promise.resolve(), planSends = 0, reloadPlans = false;
   function setPlan(what, rows, value, at) {
     if (!rows.length) return;
     var today = Number(utcToday().replace(/-/g, '')), keys = rows.map(pkey), before = keys.map(function (key) { return PLANS[key] || null; });
@@ -835,15 +1023,23 @@
     function send() {
       var part = items.slice(sent, sent + 2000);
       sent += part.length;
-      return api('plan', { what: what, items: JSON.stringify(part), value: what === 'set' || what === 'note' ? value : null }).then(function (a) {
-        if (!a || !a.ok) throw new Error('refused');
+      return api('plan', { what: what, items: JSON.stringify(part), value: value }).then(function (a) {
+        if (!a || !a.ok || a.n !== part.length) throw new Error('refused');
         return sent < items.length ? send() : null;
       });
     }
     planSends++;
+    if (what === 'done' || what === 'undone' || (what === 'set' || what === 'clear') && keys.some(function (key) {
+      return about.results && about.results[key] && about.results[key].targetId;
+    })) reloadPlans = true;
     planLine = planLine.then(send).then(function () {
       planSends--;
-      if (!planSends) minePlan = {};
+      if (!planSends) {
+        minePlan = {};
+        // A completed plan can carry a baseline from a page that has left the summary.
+        // Ordinary planning need not reload the entire URL list.
+        if (paged() || reloadPlans) { reloadPlans = false; fetchData(); }
+      }
     }, function () {
       // The server did not take it: the screen goes back to what the server has.
       planSends--;
@@ -923,22 +1119,38 @@
   }
   // "Redirect to another page": the page it leads to is picked from the published pages in hand, most visited
   // first, by a search of their addresses (and their titles once those are here). Nothing is asked of the server.
-  function pickTarget(set, at) {
+  function pickTarget(set, at, complete) {
     var n = set.length, one = n === 1, from = {}, chosen = 0;
     set.forEach(function (r) { from[r[F.PID]] = true; });
     var pool = ALL.filter(function (r) { return r[F.PID] > 0 && !from[r[F.PID]]; }).sort(function (a, b) { return (b[F.VISITS] || 0) - (a[F.VISITS] || 0) || a[F.RANK] - b[F.RANK]; });
-    var title = one ? 'Redirect to another page' : 'Redirect ' + num(n) + ' pages to another page';
+    var title = complete ? 'Compare with destination' : one ? 'Redirect to another page' : 'Redirect ' + num(n) + ' pages to another page';
     var veil = overlay('esq-sure esq-goto', '<h2>' + title + '</h2>' + (one ? '<p class="at">' + esc(set[0][F.PATH]) + '</p>' : '') +
       '<label class="esq-find">' + icon(I.search, 15, '#757e93') + '<input type="search" aria-label="Search URLs" placeholder="Search URLs" spellcheck="false" autocomplete="off"></label>' +
       '<div class="list" role="listbox" aria-label="Pages"></div>' +
-      '<p class="what">' + (one ? 'Its address leads to the page you pick.' : 'Their addresses lead to the page you pick.') + '</p>' +
-      '<footer><button type="button" data-shut="1">Cancel</button><button type="button" class="go" disabled>Redirect</button></footer>', title);
+      '<p class="what">' + (complete ? 'Choose the destination for this comparison. This does not redirect any page.' : one ? 'Its address leads to the page you pick.' : 'Their addresses lead to the page you pick.') + '</p>' +
+      '<footer><button type="button" data-shut="1">Cancel</button><button type="button" class="go" disabled>' + (complete ? 'Mark as done' : 'Redirect') + '</button></footer>', title);
     var box = veil.querySelector('input'), list = veil.querySelector('.list'), go = veil.querySelector('.go');
-    function fill() {
+    var targetSearch = 0;
+    function fill(received) {
+      if (paged() && !received) {
+        var ticket = ++targetSearch;
+        list.innerHTML = '';
+        setTimeout(function () {
+          if (ticket !== targetSearch || !veil.isConnected) return;
+          api('page', {query: JSON.stringify({ tab: 'target', omit: Object.keys(from), q: box.value.trim() })}).then(function (a) {
+            if (ticket !== targetSearch || !veil.isConnected) return;
+            pool = (a.matches || []).map(function (pair) {
+              var r = []; r[F.PID] = Number(pair[0]); r[F.PATH] = pair[1]; return r;
+            }).filter(function (r) { return !from[r[F.PID]]; });
+            fill(true);
+          });
+        }, 180);
+        return;
+      }
       var q = box.value.trim().toLowerCase(), html = '', shown = 0;
       for (var i = 0; i < pool.length && shown < 6; i++) {
         var r = pool[i];
-        if (q && r[F.PATH].toLowerCase().indexOf(q) < 0 && !(TITLES && String(TITLES[r[F.PID]] || '').indexOf(q) >= 0)) continue;
+        if (!received && q && r[F.PATH].toLowerCase().indexOf(q) < 0 && !(TITLES && String(TITLES[r[F.PID]] || '').indexOf(q) >= 0)) continue;
         html += '<button type="button" role="option" class="' + (chosen === r[F.PID] ? 'on' : '') + '" aria-selected="' + (chosen === r[F.PID]) + '" data-to="' + r[F.PID] + '" title="' + esc(r[F.PATH]) + '">' + esc(r[F.PATH]) + '</button>';
         shown++;
       }
@@ -954,9 +1166,9 @@
     list.addEventListener('click', function (e) {
       var t = e.target.closest('button');
       if (!t) return;
-      chosen = Number(t.getAttribute('data-to')); go.disabled = false; fill();
+      chosen = Number(t.getAttribute('data-to')); go.disabled = false; fill(paged());
     });
-    go.addEventListener('click', function () { if (chosen) { veil.shut(); manage('redirect', set, chosen, at); } });
+    go.addEventListener('click', function () { if (chosen) { veil.shut(); if (complete) complete(chosen); else manage('redirect', set, chosen, at); } });
     loadTitles(function () { if (veil.isConnected) fill(); });
     fill();
     box.focus();
@@ -1006,7 +1218,7 @@
       redraw();
       // A page published again, or one that no longer redirects, is back in the summary at its next build: one is
       // asked for now.
-      if (act === 'publish' || act === 'unredirect') build(null, true);
+      if (paged() || act === 'publish' || act === 'unredirect' || act === 'index' || act === 'noindex') build(null, true);
     }, function () {
       // The server did not take it: the screen goes back to what the server has.
       managing--;
@@ -1043,6 +1255,7 @@
       });
     })().then(function () {
       outSends--;
+      if (paged() && !outSends) fetchData();
       // The site's own figures (User Experience, the graph over time) follow once the server has read its days again.
       clearTimeout(outTimer);
       outTimer = setTimeout(function () { if (!outSends) build(null, false); }, 1200);
@@ -1056,9 +1269,28 @@
   }
 
   var fetches = 0;
-  function fetchData() {
-    var mine = ++fetches;
-    return api('data').then(function (a) { if (mine === fetches && a && a.rows) use(a, true); });
+  function fetchData(keep) {
+    var mine = ++fetches, remote = paged(), requested = remote ? queryKey() : '';
+    var params = pageQuery();
+    params.page = pageNumber;
+    pendingKey = requested;
+    pageProblem = false;
+    if (remote) root.classList.add('esq-loading-page');
+    return api(remote ? 'page' : 'data', remote ? {query: JSON.stringify(params)} : {}).then(function (a) {
+      if (mine !== fetches) return;
+      if (remote && queryKey() !== requested) { pageNumber = 1; return fetchData(false); }
+      if (!a || !a.rows || !a.about) throw new Error('URL list unavailable');
+      pendingKey = '';
+      pageKey = requested;
+      root.classList.remove('esq-loading-page');
+      use(a, keep !== false);
+    }).catch(function () {
+      if (mine !== fetches) return;
+      pendingKey = '';
+      pageProblem = true;
+      root.classList.remove('esq-loading-page', 'esq-busy');
+      drawFoot();
+    });
   }
 
   // ---------- the right-hand side
@@ -1076,14 +1308,17 @@
     }
     // The summary and nothing else: one row per level, then good beside low quality.
     el.over.innerHTML = cardHead('over', 'Overview') + '<div class="esq-cbody"><div class="esq-orow cols"><span></span><span>URLs</span><span>% of total</span></div>' +
-      row('all', 'All URLs', counts.all, counts.all) + row('low', 'Low quality', counts.low, counts.all) + row('fair', 'Fair', counts.fair, counts.all) + row('good', 'Good', counts.good, counts.all) + (linked() ? row('dor', L.QUALITY[4], counts.dor, counts.all) : '') + row('nev', 'Not enough visits', counts.nev, counts.all) + (OUT.length ? row('out', 'Excluded', OUT.length, 0) : '') + ratio() + '</div>';
+      row('all', 'All URLs', counts.all, counts.all) + row('low', 'Low quality', counts.low, counts.all) + row('fair', 'Fair', counts.fair, counts.all) + row('good', 'Good', counts.good, counts.all) + (linked() ? row('dor', L.QUALITY[4], counts.dor, counts.all) : '') + row('nev', 'Not enough visits', counts.nev, counts.all) + (tally('out') ? row('out', 'Excluded', tally('out'), 0) : '') + ratio() + '</div>';
 
     // One thin bar per reason; the longest reason fills the width. On the "Not indexed" tab the bars are Google's
     // own words for those pages instead.
     var bars = reasons().map(function (k) { return [REASON[k], counts['r' + k], REASON_COLOR[k]]; }), title = 'Quality Alerts';
     if (S.tab === 'r5' && DATA) {
       var by = {}, shades = ['#7c6ad6', '#9f8fe0', '#bdb2ea', '#d6cff2'];
-      DATA.forEach(function (r) { if (r[P.WHY] === 5) { var w = whyText(r); by[w] = (by[w] || 0) + 1; } });
+      if (about.counts) Object.keys(counts.coverage).forEach(function (k) {
+        var w = said[k] || REASON[5]; by[w] = (by[w] || 0) + counts.coverage[k];
+      });
+      else DATA.forEach(function (r) { if (r[P.WHY] === 5) { var w = whyText(r); by[w] = (by[w] || 0) + 1; } });
       bars = Object.keys(by).sort(function (a, b) { return by[b] - by[a] || (a < b ? -1 : 1); }).slice(0, 6).map(function (w, i) { return [esc(w), by[w], shades[Math.min(i, 3)]]; });
       title = 'Not indexed, in Google’s words';
     }
@@ -1158,7 +1393,7 @@
     var w = Math.max(80, el.score.clientWidth - 32 - 72 - 16);
     el.score.innerHTML = '<div class="esq-two">' +
       '<div class="esq-sc">' + ring(site, site != null ? site / 100 : Math.min(1, counts.scored / pages), 'Site score') + '<div><h2>Site score</h2>' +
-        (site != null ? '<b class="lv l' + levelOf(site) + '">' + LEVEL[levelOf(site)] + '</b>' + pagesBar(counts) : gathering(counts.scored, pages)) + '</div></div>' +
+        (site != null ? '<b class="lv l' + levelOf(site) + '">' + LEVEL[levelOf(site)] + '</b>' + pagesBar(counts) + '<span class="esq-coverage"' + tipOf(num(counts.scored) + ' measured, ' + num(counts.low + counts.good + counts.fair - counts.scored) + ' assessed by length or indexing') + '>' + num(counts.good + counts.fair + counts.low) + ' of ' + num(counts.all) + ' pages</span>' : gathering(counts.scored, pages)) + '</div></div>' +
       '<div class="esq-sc">' + ring(ux, ux != null ? ux / 100 : Math.min(1, n / need), 'User Experience') + '<div><h2>User Experience</h2>' +
         (ux != null ? '<b class="lv l' + levelOf(ux) + '">' + LEVEL[levelOf(ux)] + '</b>' : gathering(n, need)) +
         (s ? scoreSpark(s, ux, w) : '') + '</div></div>' +
@@ -1216,10 +1451,18 @@
       marks = '<path class="ln" d="' + line + '"></path>' + marks +
         (last >= 0 ? '<circle class="dot" cx="' + x(last).toFixed(1) + '" cy="' + y(vals[last]).toFixed(1) + '" r="3.2"></circle>' : '');
     }
+    var edits = {};
+    (s.edits || []).forEach(function (day) {
+      var delta = dayNumber(day) - dayNumber(s.start), at = Math.floor(delta / s.step);
+      if (at < 0 || at >= n) return;
+      edits[at] = (edits[at] || '') + ' · Updated ' + shortDay(day);
+      marks += '<path stroke="#8159d4" stroke-width="1.5" stroke-dasharray="3 2" d="M' +
+        (step * (delta + 0.5) / s.step).toFixed(1) + ' 0V' + h + '"></path>';
+    });
     // Resting on a step names its days and its figure.
     for (i = 0; i < n; i++) {
       hits += '<rect class="hit" x="' + (step * i).toFixed(1) + '" y="0" width="' + step.toFixed(1) + '" height="' + h + '"><title>' + stepDays(s, i) + ': ' +
-        (vals[i] == null ? 'Not enough visits' : say(kind, vals[i]) + (kind === 'v' ? '' : ', ' + num(s.v[i]) + ' visits')) + '</title></rect>';
+        (vals[i] == null ? 'Not enough visits' : say(kind, vals[i]) + (kind === 'v' ? '' : ', ' + num(s.v[i]) + ' visits')) + (edits[i] || '') + '</title></rect>';
     }
     return '<svg class="esq-plot" width="' + w + '" height="' + h + '" role="img" aria-label="' + esc(name + ' by ' + (s.step === 1 ? 'day' : 'week')) + '">' +
       (shade ? '<rect class="shade" x="' + (w * shade[0]).toFixed(1) + '" y="0" width="' + (w * (shade[1] - shade[0])).toFixed(1) + '" height="' + h + '"></rect>' : '') + marks + hits + '</svg>';
@@ -1308,6 +1551,41 @@
       rows.map(function (r) { return '<div><span>' + r[0] + '</span><i style="width:' + (100 * r[1] / most) + '%;background:' + r[2] + '"></i><b>' + num(r[1]) + '</b></div>'; }).join('') + '</div>';
   }
 
+  function resultDetails(r, kv) {
+    var result = resultOf(r), side = S.google ? 'google' : 'all';
+    if (!r[F.PDONE]) {
+      var openPlan = about.results && about.results[pkey(r)];
+      var dest = openPlan && byPid[openPlan.targetId];
+      return r[F.PLAN] === 2 && dest ? kv('Destination', esc(dest[F.PATH])) : '';
+    }
+    var text = kv('Done', dayText(r[F.PDONE]));
+    if (r[P.WAS] != null) text += kv('Saved score', scoreHtml(r[P.WAS], null));
+    if (result && result.snapshot && result.snapshot.from && result.snapshot.to) {
+      var snap = result.snapshot;
+      text += kv('Saved period', shortDay(snap.from) + ' – ' + shortDay(snap.to) + ' · ' + num(S.google ? snap.google : snap.visits) + ' visits');
+    }
+    if (!result) return text;
+    if (linked() && result.snapshot && result.snapshot.clicks != null) {
+      var saved = result.snapshot;
+      text += kv('Saved clicks', num(saved.clicks) + (saved.googleFrom && saved.googleTo ? ' · ' + shortDay(saved.googleFrom) + ' – ' + shortDay(saved.googleTo) : ''));
+    }
+    if (result.day !== L.day(r[F.PDONE])) text += kv('Change date', longDay(result.day));
+    var target = result.target || (result.targetId && byPid[result.targetId] && byPid[result.targetId][F.PATH]);
+    if (target) text += kv('Destination', esc(target));
+    if (result.missingTarget) return text + kv('Destination', 'Unknown');
+    if (result.sources) text += kv('Combined pages', num(result.sources + 1));
+    ['before', 'after'].forEach(function (key) {
+      var part = result[key], label = key === 'before' ? 'Before' : 'After';
+      if (!part) {
+        if (key === 'after' && dayAfter(result.day, 29) > utcToday()) text += kv('Results due', longDay(dayAfter(result.day, 29)));
+        return;
+      }
+      var dates = shortDay(part.dates[0]) + ' – ' + shortDay(part.dates[1]);
+      text += kv(label + ' · ' + dates, (part[side].score == null ? '—' : scoreHtml(part[side].score, null)) + ' · ' + num(part[side].visits) + ' visits');
+      if (linked()) text += kv(label + ' clicks', part.clicks == null ? '—' : num(part.clicks));
+    });
+    return text;
+  }
   function drawDetail() {
     el.dtabs.innerHTML = DTABS.map(function (n, i) {
       return '<button type="button" role="tab" class="' + (S.dtab === i ? 'on' : '') + '" aria-selected="' + (S.dtab === i) + '" data-dtab="' + i + '">' + n + '</button>';
@@ -1336,7 +1614,10 @@
     // The time bars sit beside them where the pane is wide enough for four columns.
     var wide = el.dbody.clientWidth >= (linked() ? 1082 + 31 * textPlus : 760);
     el.dbody.className = 'esq-dbody ' + (linked() ? (wide ? 'g4' : 'g3') : (wide ? 'g3 nog' : 'g2'));
+    var compare = S.tab === 'plan' && r[F.PDONE];
+    if (compare) el.dbody.className = 'esq-dbody esq-comparison' + (linked() && wide ? ' four' : '');
     el.dbody.innerHTML =
+      (compare ? '<div class="esq-kv esq-result"><div><span>Plan results</span><span></span></div>' + resultDetails(r, kv) + '</div>' : '') +
       '<div class="esq-kv"><div><span>The page</span><span></span></div>' +
         kv('Address', '<a href="' + esc(address) + '" target="_blank" rel="noopener">' + esc(address) + '</a>') +
         kv('Quality', qualityBars(r[P.CLS]) + (L.QUALITY[r[P.CLS]] || '')) +
@@ -1346,15 +1627,15 @@
         // The page's plan, for a page that has one: what is planned, the note, and once it is done the day and the score then.
         (r[F.PLAN] ? (r[F.PLAN] < 6 ? kv('Plan', L.PLANS[r[F.PLAN]]) : '') +
           (r[F.NOTE] ? '<div><span title="Note">Note</span><span title="' + esc(r[F.NOTE]) + '">' + esc(r[F.NOTE]) + '</span></div>' : '') +
-          (r[F.PDONE] ? kv('Done', dayText(r[F.PDONE])) + kv('Score before', scoreHtml(r[P.WAS], null)) : '') : '') + '</div>' +
-      (linked() ? '<div class="esq-kv nums goog"><div><span>Google Search Console</span><span></span></div>' +
+          (compare ? '' : resultDetails(r, kv)) : '') + '</div>' +
+      (linked() && (!compare || wide) ? '<div class="esq-kv nums goog"><div><span>Google Search Console</span><span></span></div>' +
         kv('Impressions, ' + esc(days), num(r[F.IMPR])) + kv('Clicks, ' + esc(days), num(r[F.CLICKS])) +
         kv('Clicks, last 3 months', num(r[F.RC])) + kv('Clicks, last 12 months', num(r[F.YC])) + kv('Impressions, last 12 months', num(r[F.YI])) +
         kv('Average place in Google', r[F.POS] == null ? '' : (r[F.POS] / 10).toLocaleString('en-US')) + kv('Last read by Google', dayText(r[F.READ])) + '</div>' : '') +
       '<div class="esq-kv nums meas"><div><span>Measured on this site</span><span></span></div>' +
         kv('Score', scoreHtml(r[P.SCORE], r)) +
         kv('Human visits', num(visits)) + kv('From Google', num(r[F.GOOGLE])) + kv('Median time on page', clock(r[P.MED])) +
-        kv('Quick exits', pct(r[P.QUICK])) + kv('Clicked through', pct(r[P.WENT])) + kv('Reached end', pct(r[P.END])) + '</div>' + (wide ? time : '');
+        kv('Quick exits', pct(r[P.QUICK])) + kv('Clicked through', pct(r[P.WENT])) + kv('Reached end', pct(r[P.END])) + '</div>' + (wide && !compare ? time : '');
   }
   // 20190303 as "Mar 3, 2019"; nothing when the day is not known.
   function dayText(d) { return d == null ? '' : longDay(L.day(d)); }
@@ -1464,7 +1745,7 @@
   // stay those of the whole site; the conditions narrow the list, and with it what is copied and exported.
 
   // The figures a condition can be about: Search Console's only while it is connected.
-  function figures() { return L.FIGURES.filter(function (k) { return (linked() || !L.FIGURE[k][4]) && (PLANNED.length || !L.FIGURE[k][5]); }); }
+  function figures() { return L.FIGURES.filter(function (k) { return (linked() || !L.FIGURE[k][4]) && (tally('plan') || !L.FIGURE[k][5]); }); }
   // A new line of the filter, nothing typed yet: the figure with the first of its comparisons.
   function blank(k) { return { f: k, op: L.comparisons(k)[0][0], t: '' }; }
   // The titles of the site's posts in small letters, by the post's number. They are not part of the summary: one
@@ -1477,7 +1758,7 @@
   }
   // The one request for the titles, unless they are here or on their way.
   function loadTitles(then) {
-    if (titlesAsked || !DATA || (TITLES && titlesOf === (about.num || 0))) return;
+    if (paged() || titlesAsked || !DATA || (TITLES && titlesOf === (about.num || 0))) return;
     var of = about.num || 0;
     titlesAsked = true;
     api('titles').then(function (a) {
@@ -1676,7 +1957,7 @@
     el.picked.innerHTML = !pickedN ? '' :
       '<button type="button" class="esq-copy" data-menu="copy" aria-haspopup="listbox">' + icon(I.copy, 14, '#4f78e0', 2.2) + '<span>Copy</span>' + icon(I.down, 14, '#4f78e0') + '</button>' +
       '<b>' + num(pickedN) + ' selected</b>' +
-      (pickedN < VIEW.length ? '<button type="button" class="esq-link" data-pick="all">Select all ' + num(VIEW.length) + '</button>' : '') +
+      (pickedN < VIEW.length ? '<button type="button" class="esq-link" data-pick="all">' + (about.page ? 'Select page · ' : 'Select all ') + num(VIEW.length) + '</button>' : '') +
       '<button type="button" class="esq-link" data-pick="none">Clear</button>';
   }
   // Every page row between two places in the list or the tree. add: on top of what is picked already.
@@ -1704,7 +1985,7 @@
     if (about.first && about.first > from && about.first <= to) from = about.first;
     var state = null;
     if (S.tab === 'mg') { state = {}; Object.keys(MG).forEach(function (id) { state[id] = mgText(MG[id]); }); }
-    return { g: S.google, linked: linked(), origin: cfg.origin, site: cfg.site, from: from, to: to, state: state, plans: PLANNED.length > 0 };
+    return { g: S.google, linked: linked(), origin: cfg.origin, site: cfg.site, from: from, to: to, state: state, plans: tally('plan') > 0, result: S.tab === 'plan' ? resultOf : null };
   }
   function asText(kind, rows) {
     var o = outAbout();
@@ -1773,10 +2054,13 @@
     }
     var n = pickedN > 1 ? pickedN : 1, many = n > 1, url = cfg.origin + r[F.PATH];
     var items = many ? [] : [['open', 'Open URL']];
-    if (!many && r[F.PID] > 0 && cfg.edit) items.push(['edit', 'Edit in WordPress']);
+    if (!many && r[F.PID] > 0 && !isOff(r) && !isMoved(r) && (!cfg.demo || cfg.readerDemo)) {
+      items.push(['readers', 'View reader activity']);
+    }
+    if (!many && r[F.PID] > 0 && cfg.edit && !cfg.demo) items.push(['edit', 'Edit in WordPress']);
     // What can be done to the page itself, for a person who may edit pages. Not the front
     // page, and not an address with no page of WordPress behind it.
-    var own = cfg.edit ? (many ? pickedRows() : [r]).filter(function (x) { return x[F.PID] > 0 && x[F.PATH] !== '/'; }) : [];
+    var own = (cfg.edit || cfg.demo) ? (many ? pickedRows() : [r]).filter(function (x) { return x[F.PID] > 0 && x[F.PATH] !== '/'; }) : [];
     var manageLines = manageItems(own), offline = (many ? pickedRows() : [r]).some(function (x) { return isOff(x) || isMoved(x); });
     if (manageLines.length) items.push(['mg', many ? 'Manage ' + num(own.length) + ' pages' : 'Manage page', '', manageLines]);
     if (items.length) items.push(null);
@@ -1787,7 +2071,7 @@
     // Last, apart from the rest: take the page out of every count and score, or put it back.
     var back = S.tab === 'out', word = back ? 'Include' : 'Exclude';
     if (many) items.push(['f-csv', 'Export as CSV'], ['f-json', 'Export as JSON'], ['f-md', 'Export as Markdown'], null, ['none', 'Clear selection']);
-    else items.push(['all', 'Select all ' + num(VIEW.length) + ' rows']);
+    else items.push(['all', (about.page ? 'Select page · ' : 'Select all ') + num(VIEW.length) + ' rows']);
     // A page that is not published, or that redirects, counts towards nothing already: there is nothing to
     // exclude, scan or write for.
     if (!offline) items.push(null, ['out', many ? word + ' ' + num(n) + ' URLs' : word]);
@@ -1800,6 +2084,11 @@
     }
     openMenu(here, items, '', function (v) {
       if (v === 'open') window.open(url, '_blank', 'noopener');
+      else if (v === 'readers') {
+        var readerUrl = new URL(url);
+        readerUrl.searchParams.set('esq_readers', '1');
+        window.open(cfg.readerDemo || readerUrl.href, '_blank', 'noopener');
+      }
       else if (v === 'edit') window.open(cfg.edit + r[F.PID], '_blank', 'noopener');
       else if (v === 'all') { picked = {}; VIEW.forEach(function (x) { picked[x[F.PATH]] = true; }); pickedN = VIEW.length; drawBar(); draw(); }
       else if (v === 'none') { unpick(); drawBar(); draw(); }
@@ -1823,13 +2112,58 @@
         '&t=' + encodeURIComponent((title || words).slice(0, 150))) +
       '&s=' + encodeURIComponent(site);
   }
-  // Saves the picked rows, or every row of the view, as a file. Made here from the rows in hand: no request.
+  // Keep a file as encoded chunks. Discard each set of rows before fetching the next.
+  // Never save a partial file or silently mix two different summaries.
+  var exporting = false;
+  function saveMatches(kind) {
+    if (exporting || !about.page) return;
+    var expected = about, total = expected.page.total, query = pageQuery(), options = outAbout();
+    var button = root.querySelector('.esq-export'), label = button.innerHTML, parts = [], count = 0;
+    exporting = true;
+    query.export = true; query.page = 1;
+    function stop() { exporting = false; button.innerHTML = label; button.disabled = false; }
+    function take() {
+      button.disabled = true;
+      button.textContent = Math.floor(100 * count / total) + '%';
+      return api('page', {query: JSON.stringify(query)}).then(function (a) {
+        var info = a.about;
+        if (!info || !info.page || info.page.total !== total || info.page.offset !== count ||
+          info.built !== expected.built || info.num !== expected.num || info.revision !== expected.revision ||
+          !a.rows || !a.rows.length || a.rows.length > total - count) throw new Error('Summary changed');
+        var rows = a.rows.slice();
+        L.prepare(a.rows);
+        var text;
+        if (kind === 'json') {
+          var doc = JSON.parse(L.toJSON(rows, options)), data = doc.pages;
+          doc.pages = [];
+          text = (count ? ',' : JSON.stringify(doc).slice(0, -2)) + JSON.stringify(data).slice(1, -1);
+          if (count + rows.length === total) text += ']}';
+        } else {
+          text = kind === 'csv' ? L.toCSV(rows, options) : L.toMarkdown(rows, options);
+          if (count) text = text.split('\n').slice(kind === 'csv' ? 1 : 4).join('\n');
+        }
+        parts.push(new Blob([text]));
+        count += rows.length;
+        query.page++;
+        if (count < total) return take();
+        downloadRows(kind, parts, options.g);
+      });
+    }
+    take().then(stop, function () {
+      stop();
+      flash('Export interrupted. Refresh and try again.', window.innerWidth / 2, 180);
+    });
+  }
   function saveRows(kind) {
+    if (kind.slice(0, 4) === 'all-') { saveMatches(kind.slice(4)); return; }
     var rows = pickedN ? pickedRows() : VIEW;
+    downloadRows(kind, [asText(kind, rows)], S.google);
+  }
+  function downloadRows(kind, parts, google) {
     var type = { csv: 'text/csv', json: 'application/json', md: 'text/markdown' }[kind];
-    var link = document.createElement('a'), url = URL.createObjectURL(new Blob([asText(kind, rows)], { type: type + ';charset=utf-8' }));
+    var link = document.createElement('a'), url = URL.createObjectURL(new Blob(parts, { type: type + ';charset=utf-8' }));
     link.href = url;
-    link.download = 'site-quality-' + (S.google ? 'google-visits-' : '') + utcToday() + '.' + kind;
+    link.download = 'site-quality-' + (google ? 'google-visits-' : '') + utcToday() + '.' + kind;
     document.body.appendChild(link); link.click(); link.remove();
     setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
   }
@@ -1937,10 +2271,20 @@
     live.since = a.now;
     live.hour = a.hour || 0;
     if (a.latest) live.latest = a.latest;
-    var any = false, arrived = false, until = Date.now() + 9000;
+    var changedVerdict = false, any = false, arrived = false, until = Date.now() + 9000;
     (a.pages || []).forEach(function (p) {
       var r = p[0] > 0 ? byPid[p[0]] : byPath[p[1]];
       if (!r) return;   // an address the summary does not hold yet: the next summary brings it
+      if (p[5] > (r[F.GOOGLE] || 0) && ((r[F.SIGNS] | r[F.GSIGNS]) & 28)) {
+        // A fresh Google visit supersedes an absence flag before the next summary is built.
+        [L.fields(false), L.fields(true)].forEach(function (f) {
+          r[f.SIGNS] &= ~28;
+          if (r[f.WHY] === 1) r[f.WHY] = 0;
+          if (r[f.CLS] === 4) r[f.CLS] = 0;
+        });
+        changedVerdict = true;
+      }
+      if (p.length > 13 && ((r[F.SCORE] == null && p[12] >= about.min) || (r[F.GSCORE] == null && p[13] >= about.min))) changedVerdict = true;
       r[F.VISITS] = p[4]; r[F.GOOGLE] = p[5]; r[F.MED] = p[6]; r[F.QUICK] = p[7]; r[F.END] = p[8];
       r[F.GMED] = p[9]; r[F.GQUICK] = p[10]; r[F.GEND] = p[11];
       if (p.length > 13) timedNow[r[F.PATH]] = [p[12], p[13]];
@@ -1951,6 +2295,14 @@
     drawLatest();
     if (!any) return;
     live.changed = true;
+    if (changedVerdict) {
+      sift();
+      show(true);
+      if (!live.rebuilding) {
+        live.rebuilding = true;
+        build(null, true).then(function () { live.rebuilding = false; });
+      }
+    }
     draw();
     if (selRow && S.dtab !== 1) drawDetail();
     if (arrived) {
@@ -2001,7 +2353,7 @@
   var greeted = false;
   function hello() {
     var g = cfg.google || {};
-    if (greeted || !cfg.hello || !DATA || !DATA.length || S.range || !linked() || !g.end || !g.days || working) return;
+    if (paged() || greeted || !cfg.hello || !DATA || !DATA.length || S.range || !linked() || !g.end || !g.days || working) return;
     greeted = true;
     var c = L.counts(DATA, false), o = outlook(), thinAt = about.thin || 300, noClicks = 0, thin = 0, indexed = 0;
     o.g = false;
@@ -2339,6 +2691,34 @@
   // ---------- Settings: where the entry sits in WordPress's menu, clearing the collected data, and putting
   // everything back as on the day of install
 
+  function storagePanel(panel) {
+    function size(bytes) {
+      var units = ['B', 'KB', 'MB', 'GB', 'TB'], i = 0;
+      while (bytes >= 1000 && i < 4) { i++; bytes /= 1000; }
+      return (Math.round(bytes * 10) / 10) + ' ' + units[i];
+    }
+    function unavailable() { panel.textContent = 'Storage information unavailable.'; }
+    api('storage').then(function (a) {
+      if (!a || !a.groups) { unavailable(); return; }
+      var names = {healthy: 'Healthy', working: 'Catching up', attention: 'Check required', paused: 'Paused', pending: 'First run pending'};
+      var labels = {visits: 'Recent visits', history: 'Compact history', search: 'Search Console', activity: 'Readers and edits', other: 'Pages and other data'};
+      var total = Number(a.bytes) || 0;
+      function stat(name, value) {
+        return '<div><span>' + esc(name) + '</span><b>' + esc(value) + '</b></div>';
+      }
+      var details = Object.keys(labels).map(function (k) { return stat(labels[k], size(a.groups[k])); }).join('');
+      if (a.oldest) details += stat('First visit date', a.oldest);
+      details += stat('Rows compacted this cycle', num(a.moved)) + stat('Expired rows removed', num(a.removed));
+      if (a.reused) details += stat('Days reused at last refresh', num(a.reused));
+      var status = names[a.status] || 'Unknown';
+      panel.innerHTML = '<div><h3>Storage</h3><span class="esq-health ' + esc(a.status) + '">' + status + '</span></div>' +
+        '<details><summary>' + size(total) + ' estimated table space</summary>' + details + '<small>MySQL can reuse allocated space after cleanup.</small></details>' +
+        (a.completed ? '<small>Last cleanup ' + esc(new Date(a.completed * 1000).toLocaleString()) + '</small>' : '') +
+        (a.overdueDays ? '<p>Oldest expired data is ' + num(a.overdueDays) + (a.overdueDays === 1 ? ' day' : ' days') + ' past retention.</p>' : '') +
+        (a.note ? '<p>' + esc(a.note) + '</p>' : '');
+    }, unavailable);
+  }
+
   function openSettings(button) {
     closeMenu();
     menu = document.createElement('div');
@@ -2351,10 +2731,12 @@
           var on = (cfg.menu === 'tools' ? 'tools' : 'top') === p[0];
           return '<button type="button" class="' + (on ? 'on' : '') + '" aria-pressed="' + on + '" data-place="' + p[0] + '">' + p[1] + '</button>';
         }).join('') + '</div></section>' +
+      '<section class="esq-storage" aria-live="polite">Checking storage…</section>' +
       '<section><button type="button" class="esq-danger" data-ask="clear">Clear the collected data</button>' +
         '<p>Every measured visit is deleted and counting starts again from now. The Search Console connection and your choices stay.</p></section>' +
       '<section><button type="button" class="esq-danger" data-ask="reset">Reset everything</button>' +
         '<p>Also disconnects Search Console and puts every choice back as on the day of install.</p></section>';
+    storagePanel(menu.querySelector('.esq-storage'));
     menu.addEventListener('click', function (e) {
       e.stopPropagation();
       var t = e.target.closest('button');
@@ -2380,7 +2762,8 @@
     var reset = what === 'reset', title = reset ? 'Reset everything' : 'Clear the collected data', days = measuredDays();
     var veil = overlay('esq-sure', '<h2>' + title + '</h2>' +
       '<div class="has">' + (days ? '<p>' + days + (days === 1 ? ' day' : ' days') + ' of measuring, since ' + dayText(about.first) + '</p>' : '') +
-        '<p>' + num(about.timed || 0) + ' timed visits by people</p></div>' +
+        '<p>' + num(about.timed || 0) + ' timed visits by people</p>' +
+        (reset && tally('plan') ? '<p>Plans and notes for ' + num(tally('plan')) + ' URLs</p>' : '') + '</div>' +
       '<p class="never">This cannot be undone.</p>' +
       '<label><input type="checkbox"><span>I understand</span></label>' +
       '<footer><button type="button" data-shut="1">Keep the data</button><button type="button" class="go" disabled>' + (reset ? 'Reset everything' : 'Clear the data') + '</button></footer>', title);
@@ -2420,6 +2803,7 @@
         if (label !== periodLabel()) { drawTabs(); drawHead(); drawScore(); }
         el.progress.style.opacity = a.done ? '0' : '1';
         el.progress.style.width = (a.done ? 100 : Math.max(4, Math.round(100 * a.share))) + '%';
+        if (a.paged && !cfg.paged) { cfg.paged = true; S.view = 'list'; pageKey = ''; }
         if (a.done) return a;
         // A summary for this period is already there and nothing is on screen yet: show it while the newer one is made.
         if (a.ready && !DATA && !fetches) fetchData();
@@ -2440,7 +2824,7 @@
   // first clicks and impressions, then the index checks. The list is refreshed as results come in.
   var working = false;
   // Google's work has come to rest: what the panel for the first day says is as complete as it gets today.
-  function rest() { working = false; setFetching(null); hello(); }
+  function rest() { working = false; setFetching(null); drawFoot(); hello(); }
   function googleWork() {
     if (!linked() || working) return;
     working = true;
@@ -2450,6 +2834,12 @@
     (function step() {
       api('google_work').then(function (a) {
         n++;
+        if (cfg.google && 'daily' in a) {
+          cfg.google.paused = !!a.paused;
+          cfg.google.daily = a.daily; cfg.google.reported = a.reported;
+          cfg.google.limited = a.limited; cfg.google.yearLimited = a.yearLimited;
+          drawHead();
+        }
         if (cfg.google && 'end' in a && (cfg.google.end !== a.end || cfg.google.days !== a.days || cfg.google.start !== a.start || !cfg.google.none !== !a.none)) {
           cfg.google.end = a.end; cfg.google.days = a.days; cfg.google.start = a.start; cfg.google.none = a.none;
           drawHead();
@@ -2519,6 +2909,7 @@
       // The text sizes in browser.css were written for 13px rows; the screen's own size is one pixel more.
       root.style.setProperty('--esq-plus', (zoomAt + 1) + 'px');
       textPlus = zoomAt + 1;
+      fitTabs();
       sizeGrid();
       fit();
     });
@@ -2719,14 +3110,35 @@
   }
 
   root.addEventListener('click', function (e) {
+    var button = e.target.closest('[data-actions],[data-impact],[data-stage]');
+    if (button) {
+      closeMenu();
+      if (button.hasAttribute('data-actions')) {
+        var box = button.getBoundingClientRect();
+        openContext({ target: button, clientX: box.left, clientY: box.bottom, preventDefault: function () {} });
+        if (e.detail === 0 && menu) menu.querySelector('button').focus();
+        return;
+      }
+      if (button.hasAttribute('data-stage')) S.stage = button.getAttribute('data-stage');
+      else { S.sort = S.sort === 'impact' ? 'visits' : 'impact'; S.order = 'desc'; }
+      S.sel = null; unpick(); show(); return;
+    }
+    var turn = e.target.closest('[data-page]');
+    if (turn) {
+      var go = turn.getAttribute('data-page');
+      if (go !== 'retry') goPage(go);
+      else fetchData(false);
+      return;
+    }
     var t = e.target.closest('[data-tab],[data-view],[data-sort],[data-folder],[data-i],[data-dtab],[data-menu],[data-open],[data-connect],[data-visits],[data-toggle],[data-card],[data-pick],[data-copy],[data-go],[data-how],[data-settings],[data-filter],[data-cond],[data-line],[data-cache],[data-console]');
     if (!t || (menu && menu.contains(t))) { if (menu && !(e.target.closest('.esq-menu'))) closeMenu(); return; }
     if (t.hasAttribute('data-menu')) {
       if (menu) { closeMenu(); return; }
       if (t.getAttribute('data-menu') === 'google') {
-        openMenu(t, [['off', 'Disconnect']], '', function () {
-          api('disconnect').then(function (a) { cfg.google = a; drawGoogle(); });
-        });
+        openMenu(t, cfg.demo ? [] : [['off', 'Disconnect']], '', function () {
+          if (cfg.demo) return;
+          api('disconnect').then(function (a) { cfg.google = a; drawGoogle(); build(null, true); });
+        }, coverageNote());
       } else if (t.getAttribute('data-menu') === 'period') {
         openRange(t);
       } else if (t.getAttribute('data-menu') === 'copy') {
@@ -2734,7 +3146,14 @@
       } else if (t.getAttribute('data-menu') === 'export') {
         var n = pickedN || VIEW.length;
         var what = !n ? 'No rows in this view' : pickedN ? (n === 1 ? 'The selected row' : 'The ' + num(n) + ' selected rows') : (n === 1 ? 'The row in this view' : 'All ' + num(n) + ' rows in this view');
-        openMenu(t, n ? [['csv', 'CSV'], ['json', 'JSON'], ['md', 'Markdown']] : [], '', saveRows, what);
+        if (about.page && !pickedN) what = 'This page · ' + num(n) + ' rows';
+        var formats = n ? [['csv', 'CSV'], ['json', 'JSON'], ['md', 'Markdown']] : [];
+        if (!pickedN && about.page && about.page.total > n) {
+          formats = formats.concat(formats.map(function (format) {
+            return ['all-' + format[0], format[1] + ' · All ' + num(about.page.total)];
+          }));
+        }
+        openMenu(t, formats, '', saveRows, what);
       } else {
         var onReason = /^r/.test(S.tab);
         openMenu(t, [['', 'All reasons']].concat(reasons().map(function (k) { return ['r' + k, REASON[k]]; })), onReason ? S.tab : '', function (v) {
@@ -2792,7 +3211,14 @@
       return;
     }
     if (t.hasAttribute('data-copy')) { if (selRow) toClipboard(paneText(selRow), t); return; }
-    if (t.hasAttribute('data-view')) { S.view = t.getAttribute('data-view'); S.sel = null; unpick(); show(); return; }
+    if (t.hasAttribute('data-view')) {
+      var view = t.getAttribute('data-view');
+      if (view === S.view) return;
+      if (cfg.paged && view === 'tree' && !window.confirm('Tree view loads the entire URL list into this browser. Continue?')) return;
+      S.view = view; S.sel = null; unpick();
+      if (cfg.paged) fetchData(false); else show();
+      return;
+    }
     if (t.hasAttribute('data-sort') && (eatClick || e.target.closest('.esq-cr'))) { eatClick = false; return; }
     if (t.hasAttribute('data-sort')) {
       var key = t.getAttribute('data-sort');
@@ -2821,14 +3247,25 @@
       return;
     }
     if (t.hasAttribute('data-open')) {
+      if (paged() && !window.confirm('Tree view loads the entire URL list into this browser. Continue?')) return;
       var prefix = t.getAttribute('data-open');
       S.view = 'tree'; S.tab = 'low'; S.sel = null; S.time = false; root.classList.remove('esq-time');
       unpick();
       open = {}; open[prefix] = true;
-      drawOverview(); show(); return;
+      if (cfg.paged) fetchData(false); else { drawOverview(); show(); } return;
     }
   });
+  function goPage(value) {
+    if (!about.page || !value || pendingKey) return;
+    pageNumber = Math.max(1, Math.min(Math.ceil(about.page.total / about.page.size), parseInt(value, 10) || 1));
+    if (pageNumber === about.page.page) return;
+    S.sel = null; unpick(); fetchData(false);
+  }
+  document.addEventListener('change', function (e) {
+    if (e.target.matches('#esq .esq-pages input')) goPage(e.target.value);
+  });
   document.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && e.target.matches('#esq .esq-pages input')) { e.preventDefault(); e.target.blur(); return; }
     if (e.key === 'Escape') { closeMenu(); return; }
     // Cmd or Ctrl with C copies the picked rows (or the open one) as a table. Text someone has marked, and a
     // box they are typing in, are left to the browser.
@@ -2847,7 +3284,7 @@
     var typing = 0;
     el.search.addEventListener('input', function () {
       clearTimeout(typing);
-      typing = setTimeout(function () { S.q = el.search.value.trim(); S.sel = null; unpick(); show(); }, 80);
+      typing = setTimeout(function () { S.q = el.search.value.trim(); S.sel = null; unpick(); show(); }, paged() ? 240 : 80);
     });
     el.grid.addEventListener('contextmenu', openContext);
     // A list that was opened at the pointer does not stay behind when the rows move under it.
@@ -2859,6 +3296,11 @@
     });
     // Arrow keys walk the list one address at a time.
     el.grid.addEventListener('keydown', function (e) {
+      if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+        var action = el.grid.querySelector('.esq-row.sel [data-actions]');
+        if (action) { e.preventDefault(); action.click(); }
+        return;
+      }
       if (S.view !== 'list' || (e.key !== 'ArrowDown' && e.key !== 'ArrowUp')) return;
       e.preventDefault();
       var i = Math.max(0, Math.min(VIEW.length - 1, S.selIndex + (e.key === 'ArrowDown' ? 1 : -1)));
@@ -2871,6 +3313,7 @@
   }
 
   frame();
+  wireNav();
   wire();
   wireLive();
   wireColumns();
@@ -2881,7 +3324,7 @@
   applyPanels();
   readAddress();
   drawGoogle();
-  // A small site's summary came with the screen and is shown at once. A large one is fetched now, in one answer.
+  // A small site's summary came with the screen and is shown at once. A large one starts with a page.
   if (cfg.ready && cfg.data) use(cfg.data);
   else { show(); if (cfg.ready) fetchData(); }
   build().then(googleWork);

@@ -67,6 +67,12 @@ function page(opts = {}) {
     },
     addEventListener: (name, fn) => { (onWindow[name] ||= []).push(fn); },
   };
+  if (opts.sections) {
+    window.__esq.sections = true;
+    const node = top => ({getBoundingClientRect: () => ({top: top-window.pageYOffset})});
+    window.esqSections = () => ({layout:'adcf1234',nodes:opts.sections.map(node),
+      start:{compareDocumentPosition:()=>4},end:{...node(6200),compareDocumentPosition:()=>2}});
+  }
   let loading = !!opts.loading;
   const document = {
     get readyState() { return loading ? 'loading' : 'complete'; },
@@ -689,7 +695,7 @@ test('a click on a link to another page of the site is noted, however short the 
 });
 
 test('a link to another site, a link opened in a new tab, a phone number and a sent form all count', () => {
-  for (const [name, e] of [['click', on('https://shop.example.org/thing')], ['auxclick', on('/next-page/')], ['click', on('tel:+15550100')], ['click', on('mailto:someone@example.com')], ['submit', { target: {} }]]) {
+  for (const [name, e] of [['click', on('https://shop.example.org/thing')], ['auxclick', { ...on('/next-page/'), button: 1 }], ['click', on('tel:+15550100')], ['click', on('mailto:someone@example.com')], ['submit', { target: {} }]]) {
     const p = page();
     p.wait(3000);
     p.input(name, e);
@@ -708,6 +714,15 @@ test('a click on nothing, a jump within the page and a click made by a script do
   }
 });
 
+test('right-click and cancelled actions do not earn click-through credit', () => {
+  for (const [name, e] of [['auxclick', { ...on('/next/'), button: 2 }], ['click', { ...on('/next/'), defaultPrevented: true }], ['submit', { defaultPrevented: true }]]) {
+    const p = page();
+    p.input(name, e);
+    p.hide();
+    assert.equal(p.sent[0].c[3], 0);
+  }
+});
+
 test('the same address with another question after it is another page', () => {
   const p = page({ path: '/shop/', search: '?page=1' });
   p.wait(3000);
@@ -719,11 +734,40 @@ test('the same address with another question after it is another page', () => {
 test('a link followed in a new tab is sent again when the visitor reads on: the later send replaces the first', () => {
   const p = page();
   p.wait(4000);
-  p.input('auxclick', on('/next-page/'));
+  p.input('auxclick', { ...on('/next-page/'), button: 1 });
   p.hide();
   p.show();
   p.wait(20000);
   p.hide();
   assert.deepEqual(p.sent.map((m) => m.c), [[2, 4, 0, 1], [2, 24, 0, 1]]);
   assert.deepEqual(p.sent[1].o, [2, 4, 0, 1]);
+});
+
+test('section exposure records a direct jump without inventing intermediate readers', () => {
+  const p=page({sections:[0,1000,2000,3000]});
+  p.wait(1400); p.scrollTo(3000); p.wait(2300); p.hide();
+  assert.equal(p.sent.length,1);
+  assert.equal(p.sent[0].x, 'adcf12340000900000');
+});
+test('section exposure counts adjacency in reading order and only once', () => {
+  const p=page({sections:[0,1000,2000]});
+  p.wait(1500); p.scrollTo(1000); p.wait(1700); p.scrollTo(0); p.wait(2000); p.hide();
+  assert.equal(p.sent[0].x,'adcf12340000300001');
+});
+test('rapid scroll and background time do not qualify a section', () => {
+  const p=page({sections:[0,1000,2000]});
+  p.wait(200); p.scrollTo(1000); p.wait(150); p.hide(); p.wait(10000);
+  assert.equal(p.sent[0].x, 'adcf12340000000000');
+});
+test('a deliberate click in a section qualifies without a long dwell', () => {
+  const p=page({sections:[0,1000,2000]});
+  p.input('click',{clientY:250,target:{nodeType:1}}); p.hide();
+  assert.equal(p.sent[0].x,'adcf12340000100000');
+});
+test('phone follow-up binds the previous exposure to its check-in', () => {
+  const p=page({sections:[0,1000,2000],touchPoints:3,coarse:true});
+  p.wait(17000); p.scrollTo(1000); p.wait(2800); p.hide();
+  assert.ok(p.sent.length>1);
+  assert.equal(p.sent[1].y,p.sent[0].x);
+  assert.equal(p.sent.at(-1).x,'adcf12340000300001');
 });

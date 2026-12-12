@@ -2,9 +2,7 @@
 /**
  * Site Quality: what the URL browser asks for.
  *
- * The screen takes the whole summary once (one short row per address) and does its own choosing, searching,
- * sorting and folders in the browser, so a click never waits for the server. Copies and export files are made
- * in the browser too, from the same rows.
+ * Small inventories stay local. The paged list shares the same row format and detail pane.
  */
 
 if (!defined('ABSPATH')) {
@@ -13,6 +11,8 @@ if (!defined('ABSPATH')) {
 
 require_once __DIR__ . '/pages.php';
 require_once __DIR__ . '/plan.php';
+require_once __DIR__ . '/results.php';
+require_once __DIR__ . '/pagination.php';
 
 /**
  * The summary as the screen takes it: one short row per address, 5,000 at a time in the order of their keys.
@@ -34,18 +34,28 @@ require_once __DIR__ . '/plan.php';
  *
  * $after  the key of the last row already taken, '' to start; set to the last key of this part
  */
-function erics_site_quality_data_part($wpdb, &$after)
+function erics_site_quality_data_part($wpdb, &$after, $keys = null)
 {
     $pages = erics_site_quality_pages_table($wpdb);
-    $rows = $wpdb->get_results($wpdb->prepare(
-        "SELECT HEX(p.uh), p.path, cls, why, google, visits, med, words, quick, fin, DATE_FORMAT(pub, '%%Y%%m%%d'), idx, impr, clicks, cov, signs, det,
+    $ready = erics_site_quality_plan_ready($wpdb);
+    $fields = $ready ? 'pl.plan, pl.note, pl.done, IF(pl.done,pl.was,NULL), IF(pl.done,pl.gwas,NULL)' : 'NULL, NULL, NULL, NULL, NULL';
+    $join = $ready ? "LEFT JOIN {$wpdb->prefix}esq_plan pl ON pl.uh = p.uh" : '';
+    if ($keys === array()) {
+        return array();
+    }
+    $selection = $keys === null ? $wpdb->prepare('p.uh > UNHEX(%s) ORDER BY p.uh ASC LIMIT 5000', $after)
+        : 'p.uh IN (' . erics_site_quality_page_keys($keys) . ')';
+    $rows = $wpdb->get_results(
+        "SELECT HEX(p.uh), p.path, cls, why, google, visits, med, words, quick, fin, DATE_FORMAT(pub, '%Y%m%d'), idx, impr, clicks, cov, signs, det,
                 p.pid, gcls, gwhy, gmed, gquick, gfin, gsigns, gdet, score, went, gscore, gwent,
-                DATE_FORMAT(modified, '%%Y%%m%%d'), rclicks, yclicks, yimpr, pos, DATE_FORMAT(crawled, '%%Y%%m%%d'), o.uh IS NOT NULL,
-                pl.plan, pl.note, pl.done, pl.was, pl.gwas
-         FROM {$pages} p LEFT JOIN {$wpdb->prefix}esq_out o ON o.uh = p.uh LEFT JOIN {$wpdb->prefix}esq_plan pl ON pl.uh = p.uh
-         WHERE p.uh > UNHEX(%s) ORDER BY p.uh ASC LIMIT 5000",
-        (string) $after
-    ), ARRAY_N);
+                DATE_FORMAT(modified, '%Y%m%d'), rclicks, yclicks, yimpr, pos, DATE_FORMAT(crawled, '%Y%m%d'), o.uh IS NOT NULL,
+                {$fields}
+         FROM {$pages} p LEFT JOIN {$wpdb->prefix}esq_out o ON o.uh = p.uh {$join}
+         WHERE {$selection}", ARRAY_N);
+    if ($keys !== null && $rows !== null) {
+        $rows = array_replace(array_fill_keys($keys, null), array_column($rows, null, 0));
+        $rows = array_filter($rows);
+    }
     $out = array();
     foreach ((array) $rows as $row) {
         $after = $row[0];
@@ -85,7 +95,7 @@ function erics_site_quality_data_part($wpdb, &$after)
 }
 
 /** What the screen needs to know about the summary as a whole. */
-function erics_site_quality_data_about($wpdb)
+function erics_site_quality_data_about($wpdb, $keys = null, $ids = null)
 {
     list($daily) = erics_site_quality_tables($wpdb);
     $state = erics_site_quality_build_state();
@@ -97,7 +107,7 @@ function erics_site_quality_data_about($wpdb)
         'from'       => (string) ($state['shown_from'] ?? ''),
         'to'         => (string) ($state['shown_to'] ?? ''),
         // The first day anything was measured, and today as the server counts days.
-        'first'      => $wpdb->get_var("SELECT MIN(day) FROM {$daily}"),
+        'first'      => erics_site_quality_first_day($wpdb),
         'today'      => gmdate('Y-m-d'),
         // Anything recorded today or yesterday means the measuring is running.
         'collecting' => (bool) $wpdb->get_var($wpdb->prepare("SELECT 1 FROM {$daily} WHERE day >= %s LIMIT 1", gmdate('Y-m-d', time() - 86400))),
@@ -120,11 +130,12 @@ function erics_site_quality_data_about($wpdb)
         'built'      => (int) ($state['built'] ?? 0),
         'latest'     => erics_site_quality_latest($wpdb),
         // The pages changed from this screen (set to draft, redirected, noindex), for the "Changed" tab.
-        'changed'    => function_exists('erics_site_quality_changed') && function_exists('get_post') ? erics_site_quality_changed($wpdb) : array(),
+        'changed'    => function_exists('erics_site_quality_changed') && function_exists('get_post') ? erics_site_quality_changed($wpdb, $ids) : array(),
         // The pages that carry noindex through the SEO plugin's own switch, not given here: the menu offers to remove it.
-        'noindex'    => function_exists('erics_site_quality_noindex_elsewhere') ? erics_site_quality_noindex_elsewhere($wpdb, erics_site_quality_noindex_kind()) : array(),
+        'noindex'    => function_exists('erics_site_quality_noindex_elsewhere') ? erics_site_quality_noindex_elsewhere($wpdb, erics_site_quality_noindex_kind(), $ids) : array(),
         // The plans of pages that are no longer in the summary, for the "Planned" tab.
-        'plans'      => erics_site_quality_plans_apart($wpdb),
+        'results'    => erics_site_quality_plan_ready($wpdb) ? erics_site_quality_results($wpdb, $keys) : array(),
+        'plans'      => $keys === null && erics_site_quality_plan_ready($wpdb) ? erics_site_quality_plans_apart($wpdb) : array(),
     );
 }
 

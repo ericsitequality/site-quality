@@ -8,6 +8,7 @@ if (!defined('ABSPATH')) {
 }
 
 require_once __DIR__ . '/record.php';
+require_once __DIR__ . '/history.php';
 
 /**
  * The time, in 64ths of a second, of the visit at place $place (1 is the shortest) among the $count visits of one
@@ -313,14 +314,12 @@ function erics_site_quality_pages($wpdb, $days, array $kinds = array(1, 2))
     // Of the visits under 15 seconds, the ones that followed a link: they are not quick exits.
     $sums[] = "SUM(IF(x.bin IN ({$in}), LEAST(x.t0, x.k0) + LEAST(x.t1, x.k1) + LEAST(x.t2, x.k2), 0)) AS kq";
 
-    $rows = $wpdb->get_results($wpdb->prepare(
+    $source = erics_site_quality_daily_source($wpdb, $wpdb->prepare('day >= %s', $since), $since);
+    $rows = $wpdb->get_results(
         'SELECT u.pid, u.path, ' . implode(', ', $sums) . "
-         FROM {$daily} x JOIN {$urls} u ON u.uh = x.uh
-         WHERE x.day >= %s
+         FROM {$source} x JOIN {$urls} u ON u.uh = x.uh
          GROUP BY x.uh, u.pid, u.path
-         ORDER BY visits DESC, u.path ASC",
-        $since
-    ), ARRAY_A);
+         ORDER BY visits DESC, u.path ASC", ARRAY_A);
 
     $out = array();
     foreach ((array) $rows as $row) {

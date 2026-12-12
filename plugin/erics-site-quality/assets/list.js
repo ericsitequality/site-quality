@@ -1,7 +1,6 @@
 // Site Quality: the list's own work, done in the browser.
-// The whole summary (one short row per address) is handed over once. Choosing a tab, searching, sorting and
-// opening folders are then worked out here, so nothing waits for the server. Sized for 100,000 addresses.
-// Copying rows and making the export files happens here too, from the same rows.
+// Small inventories, work queues and folder trees use local filtering. Server-paged
+// lists share the same row, filter and file formats.
 //
 // Every address carries its verdict and reading figures twice: read from all visits by people, and read from
 // the visits that came from Google alone. The functions below take "g" (true for Google's visitors) to say
@@ -146,7 +145,42 @@
   // more: a test every row must pass as well (the conditions of the filter, see matcher()); null for none.
   // words: the words the Status cell shows for a row ('' for none). With it, a sort on Status goes by those
   // words, so rows that say the same thing sit together; rows that say nothing go last either way.
-  function view(rows, tab, q, sort, order, g, more, words) {
+  // The same traffic basis in both views, with the score for the selected audience.
+  // Unscored pages have no known weakness and sort last.
+  function impact(r, g) {
+    var score = r[g ? GSCORE : SCORE];
+    return score == null ? null : (r[GOOGLE] || 0) * (100 - score);
+  }
+  function planView(rows, stage) {
+    return !stage ? rows : rows.filter(function (r) { return !!r[PDONE] === (stage === 'done'); });
+  }
+  function comparison(result, google) {
+    var key = google ? 'google' : 'all', a = result && result.before, b = result && result.after;
+    var before = a && a[key] ? a[key].score : null, after = b && b[key] ? b[key].score : null;
+    return { prior: before, after: after, delta: before == null || after == null ? null : after - before,
+      clickDelta: !a || !b || a.clicks == null || b.clicks == null ? null : b.clicks - a.clicks };
+  }
+  function outcomes(rows, get, today, google) {
+    var since = Date.parse(today) - 89 * 86400000, seen = new Set();
+    var totals = { improved: 0, declined: 0, unchanged: 0, waiting: 0, before: 0, after: 0, pairs: 0 };
+    rows.forEach(function (r) {
+      if (!r[PDONE] || Date.parse(day(r[PDONE])) < since || Date.parse(day(r[PDONE])) > Date.parse(today)) return;
+      var data = get(r), c = comparison(data, google);
+      if (data && data.group) {
+        if (seen.has(data.group)) return;
+        seen.add(data.group);
+      }
+      totals[c.delta == null ? 'waiting' : c.delta > 0 ? 'improved' : c.delta < 0 ? 'declined' : 'unchanged']++;
+      if (c.clickDelta != null) {
+        totals.pairs++;
+        totals.before += data.before.clicks;
+        totals.after += data.after.clicks;
+      }
+    });
+    return totals;
+  }
+
+  function view(rows, tab, q, sort, order, g, more, words, result) {
     var keep = inTab(tab, g), text = String(q || '').trim().toLowerCase(), out = [], i;
     if (!keep && !text && !more) {
       out = rows.slice();
@@ -160,6 +194,15 @@
       }
     }
     var col = g && GSORT.hasOwnProperty(sort) ? GSORT[sort] : SORT.hasOwnProperty(sort) ? SORT[sort] : VISITS, up = order === 'asc';
+    if (sort === 'impact' || (result && /^(prior|after|delta|clickDelta)$/.test(sort))) {
+      var values = out.map(function (r) { return [r, sort === 'impact' ? impact(r, g) : comparison(result(r), g)[sort]]; });
+      return values.sort(function (a, b) {
+        if (a[1] === b[1]) return (a[0][RANK] || 0) - (b[0][RANK] || 0);
+        if (a[1] == null) return 1;
+        if (b[1] == null) return -1;
+        return up ? a[1] - b[1] : b[1] - a[1];
+      }).map(function (pair) { return pair[0]; });
+    }
     if (col === PATH) return up ? out : out.reverse();
     if (sort === 'reason' && words) {
       var said = out.map(function (r) { return [String(words(r) || '').toLowerCase(), r]; });
@@ -413,7 +456,11 @@
     quality: 'Low, Fair, Good, Dormant (no score yet and no visits from Google), or null when there are not enough visits to say',
     reason: 'What is noted about the page: every sign it carries',
     score: '0 to 100. Every visit by a person counts by how long the person used the page (under 5 seconds 0, a minute or more 100), or 100 when it ended with a click on a link to another page. Recent visits count more.',
-    score_before: 'The score on the day the plan was marked done',
+    score_before: 'Score saved from the dashboard before the page went offline or when work was marked done',
+    score_before_28d: 'Score over 28 complete days before the change',
+    score_after_28d: 'Score over 28 complete days after the change',
+    score_change: 'Score change in points across the two complete periods',
+    google_clicks_change: 'Change in Google clicks across the two complete periods',
     plan: 'What is planned for the page: Update, Merge, Redirect, Remove or Keep',
     note: 'The note kept with the page',
     done: 'Day the plan was marked done',
@@ -437,7 +484,12 @@
   };
   // files: for a file, which also carries the figures beyond the columns.
   function outCols(o, files) {
-    return OUT.filter(function (c) { return (files || !c[4]) && (o.plans || !c[5]) && (o.linked || (c[0] !== 'indexed' && !(FIGURE[c[0]] && FIGURE[c[0]][4]))); });
+    var columns = OUT;
+    if (o.result) {
+      columns = OUT.concat([['prior', 'Before (28 days)', 'score_before_28d', 1], ['after', 'After (28 days)', 'score_after_28d', 1],
+        ['delta', 'Score change', 'score_change', 1]], o.linked ? [['clickDelta', 'Google clicks change', 'google_clicks_change', 1]] : []);
+    }
+    return columns.filter(function (c) { return (files || !c[4]) && (o.plans || !c[5]) && (o.linked || (c[0] !== 'indexed' && !(FIGURE[c[0]] && FIGURE[c[0]][4]))); });
   }
   // 20190303 as "2019-03-03".
   function day(d) { if (d == null) return ''; d = String(d); return d.slice(0, 4) + '-' + d.slice(4, 6) + '-' + d.slice(6, 8); }
@@ -465,6 +517,7 @@
           // The "Changed" tab: the page's state there ("Draft, redirects to /x/"), as its Status column shows it.
           if (o.state && o.state[r[PID]]) return o.state[r[PID]];
           return r[P.WHY] ? signs(r, o.g).join(', ') : screen && r[P.CLS] === 0 ? 'Not enough visits' : '';
+        case 'prior': case 'after': case 'delta': case 'clickDelta': return plain(comparison(o.result(r), o.g)[c[0]]);
         case 'score': return plain(r[P.SCORE]);
         case 'before': return plain(r[P.WAS]);
         case 'plan': return r[PLAN] && r[PLAN] < 6 ? PLANS[r[PLAN]] : '';
@@ -545,6 +598,11 @@
         last_changed: day(r[MOD]) || null, clicks_last_3_months: nul(r[RC]), clicks_last_12_months: nul(r[YC]), impressions_last_12_months: nul(r[YI]),
         average_place_in_google: r[POS] == null ? null : r[POS] / 10, last_read_by_google: day(r[READ]) || null
       }, one = {};
+      if (o.result) {
+        var info = comparison(o.result(r), o.g);
+        all.score_before_28d = info.prior; all.score_after_28d = info.after;
+        all.score_change = info.delta; all.google_clicks_change = info.clickDelta;
+      }
       cols.forEach(function (c) { one[c[2]] = all[c[2]]; });
       return one;
     });
@@ -571,6 +629,7 @@
   root.esqList = {
     F: { PATH: PATH, CLS: CLS, WHY: WHY, GOOGLE: GOOGLE, VISITS: VISITS, MED: MED, WORDS: WORDS, QUICK: QUICK, END: END, PUB: PUB, IDX: IDX, IMPR: IMPR, CLICKS: CLICKS, COV: COV, DET: DET, PID: PID, GCLS: GCLS, GWHY: GWHY, GMED: GMED, GQUICK: GQUICK, GEND: GEND, GDET: GDET, SCORE: SCORE, WENT: WENT, GSCORE: GSCORE, GWENT: GWENT, MOD: MOD, RC: RC, YC: YC, YI: YI, POS: POS, READ: READ, OUT: EXCLUDED, PLAN: PLAN, NOTE: NOTE, PDONE: PDONE, WAS: WAS, GWAS: GWAS, PWORD: PWORD, RANK: RANK, DIR: DIR },
     fields: fields, dir: dir, prepare: prepare, counts: counts, topFolders: topFolders, view: view, tree: tree, detail: detail, timed: timed, siteScore: siteScore, SITE_FAIR: SITE_FAIR, SITE_PAGES: SITE_PAGES,
+    impact: impact, planView: planView, comparison: comparison, outcomes: outcomes,
     PLANS: PLANS, plan: plan, REASON: REASON, SIGN: SIGN, signs: signs, badness: badness, QUALITY: QUALITY, daysText: daysText, rate: rate, daysUntil: daysUntil, waitText: waitText, arrivals: arrivals, toCSV: toCSV, toTable: toTable, toMarkdown: toMarkdown, toJSON: toJSON, toAddresses: toAddresses,
     FIGURE: FIGURE, FIGURES: FIGURES, comparisons: comparisons, typed: typed, said: said, matcher: matcher, condsText: condsText, condsFrom: condsFrom, day: day, words: words
   };

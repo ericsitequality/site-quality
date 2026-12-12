@@ -633,3 +633,33 @@ test('a sort on Status goes by the words the cell shows: the same words sit toge
   // Without the words (a caller that has none), the old order by the reason's number still stands.
   assert.equal(L.view(rows, 'all', '', 'reason', 'asc').length, 10);
 });
+
+test('highest impact weighs weakness by Google visits and leaves unmeasured pages last', () => {
+  const input = L.prepare([row('/low/',1,2,8,900,3,300,20200101,[12,0,2,0]),
+    row('/busy/',1,2,12000,13000,22,300,20200101,[38,0,97,0]), row('/thin/',1,4,50,50,null)]);
+  same(paths(L.view(input, 'low', '', 'impact', 'desc', false)), ['/busy/','/low/','/thin/']);
+  assert.equal(L.impact(input[0], true), 36000);
+});
+
+test('plan stages and 90-day comparisons count a combined destination once', () => {
+  const rows = site().slice(0,5);
+  [20261015,20261015,20261028,20260601,null].forEach((date,i) => L.plan(rows[i], [2,'',date,56,52]));
+  assert.equal(L.planView(rows, 'done').length, 4);
+  assert.equal(L.planView(rows, 'open').length, 1);
+  const get = r => r === rows[2] ? null : {group:'common',before:{all:{score:0},google:{score:40},clicks:40},after:{all:{score:80},google:{score:null},clicks:68}};
+  same(L.outcomes(rows,get,'2026-12-11',false),{improved:1,declined:0,unchanged:0,waiting:1,before:40,after:68,pairs:1});
+  assert.equal(L.comparison(get(rows[0]),true).delta,null);
+  assert.equal(L.comparison(get(rows[0]),false).delta,80);
+  assert.equal(L.comparison(get(rows[0]),false).clickDelta,28);
+});
+
+test('Planned exports keep the original saved score separate from fixed comparisons', () => {
+  const rows = site().slice(0,1);
+  L.plan(rows[0],[1, 'Update charts', 20261025, 53, 50]);
+  const o = { site:'https://example.com/', origin:'https://example.com', plans:true, linked:true, g:false,
+    result: () => ({before:{all:{score:51},clicks:40},after:{all:{score:75},clicks:65}}) };
+  const r = JSON.parse(L.toJSON(rows,o)).pages[0];
+  same([r.score_before,r.score_before_28d,r.score_after_28d,r.score_change,r.google_clicks_change],[53,51,75,24,25]);
+  assert.ok(L.toCSV(rows,o).trim().endsWith(',51,75,24,25'));
+  assert.equal('google_clicks_change' in JSON.parse(L.toJSON(rows,{...o,linked:false})).pages[0],false);
+});

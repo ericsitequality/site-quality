@@ -75,12 +75,10 @@ function erics_site_quality_live($wpdb, $since, $key)
         $picks[] = "COALESCE(SUM({$pick}), 0) AS {$col}";
     }
     foreach ($changed as $page) {
-        $row = $wpdb->get_row($wpdb->prepare(
-            'SELECT ' . implode(', ', $picks) . " FROM {$daily} WHERE uh = UNHEX(%s) AND day BETWEEN %s AND %s AND bin IN (1, 2)",
-            $page['uh'],
-            $span['from'],
-            $span['to']
-        ), ARRAY_A);
+        $where = $wpdb->prepare('uh = UNHEX(%s) AND day BETWEEN %s AND %s AND bin IN (1,2)',
+            $page['uh'], $span['from'], $span['to']);
+        $source = erics_site_quality_daily_source($wpdb, $where, $span['from']);
+        $row = $wpdb->get_row('SELECT ' . implode(', ', $picks) . " FROM {$source} x", ARRAY_A);
         if (!$row) {
             continue;
         }
@@ -106,7 +104,7 @@ function erics_site_quality_live($wpdb, $since, $key)
 function erics_site_quality_timeline($wpdb, $pid, $path, $period)
 {
     list($daily) = erics_site_quality_tables($wpdb);
-    $first = $wpdb->get_var("SELECT MIN(day) FROM {$daily}");
+    $first = erics_site_quality_first_day($wpdb);
     if ($first === null) {
         return null;
     }
@@ -118,12 +116,10 @@ function erics_site_quality_timeline($wpdb, $pid, $path, $period)
     foreach (erics_site_quality_site_columns() as $col => $pick) {
         $picks[] = "SUM({$pick}) AS {$col}";
     }
-    $rows = $wpdb->get_results($wpdb->prepare(
-        'SELECT day, ' . implode(', ', $picks) . " FROM {$daily}
-         WHERE uh = UNHEX(%s) AND day >= %s AND bin IN (1, 2) GROUP BY day",
-        $key,
-        erics_site_quality_series_from($today, $span['from'], $span['to'])
-    ), ARRAY_A);
+    $from = erics_site_quality_series_from($today, $span['from'], $span['to']);
+    $where = $wpdb->prepare('uh = UNHEX(%s) AND day >= %s AND bin IN (1,2)', $key, $from);
+    $source = erics_site_quality_daily_source($wpdb, $where, $from);
+    $rows = $wpdb->get_results('SELECT day, ' . implode(', ', $picks) . " FROM {$source} x GROUP BY day", ARRAY_A);
     $days = array('' => array(), 'g' => array());
     foreach ((array) $rows as $row) {
         foreach (array('', 'g') as $who) {
@@ -131,8 +127,16 @@ function erics_site_quality_timeline($wpdb, $pid, $path, $period)
         }
     }
     $min = (int) erics_site_quality_rules()['min_visits'];
-    return array(
+    $series = array(
         'all'    => erics_site_quality_series($days[''], (string) $first, $today, $span['from'], $span['to'], $min),
         'google' => erics_site_quality_series($days['g'], (string) $first, $today, $span['from'], $span['to'], $min),
     );
+    if ((int) $pid > 0) {
+        $edits = $wpdb->get_col($wpdb->prepare("SELECT day FROM {$wpdb->prefix}esq_edits WHERE pid=%d AND day>=%s ORDER BY day",
+            $pid, $series['all']['start']));
+        if ($edits) {
+            $series['all']['edits'] = $series['google']['edits'] = $edits;
+        }
+    }
+    return $series;
 }

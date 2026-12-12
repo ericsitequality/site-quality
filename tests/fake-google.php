@@ -61,7 +61,7 @@ if (strpos($path, '/searchAnalytics/query') !== false) {
     foreach (array_slice($all, (int) ($ask['startRow'] ?? 0), (int) ($ask['rowLimit'] ?? 1000)) as $r) {
         $rows[] = array('keys' => array($r[0]), 'clicks' => $r[1], 'impressions' => $r[2], 'ctr' => 0, 'position' => $r[3] ?? 1);
     }
-    echo json_encode($rows ? array('rows' => $rows) : new stdClass());
+    echo json_encode(array('responseAggregationType' => 'byPage', 'rows' => $rows));
     exit;
 }
 if (strpos($path, '/urlInspection/index:inspect') !== false) {

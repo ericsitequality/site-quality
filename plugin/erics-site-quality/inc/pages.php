@@ -12,6 +12,8 @@ if (!defined('ABSPATH')) {
 }
 
 require_once __DIR__ . '/stats.php';
+require_once __DIR__ . '/baseline.php';
+require_once __DIR__ . '/storage.php';
 
 /**
  * The rules for a verdict, all in one place.
@@ -141,6 +143,20 @@ function erics_site_quality_span($key = null)
     }
     $days = in_array((int) $key, erics_site_quality_periods(), true) ? (int) $key : 28;
     return array('key' => (string) $days, 'from' => erics_site_quality_since($days), 'to' => $today, 'days' => $days, 'custom' => false);
+}
+
+/** Explicit noindex settings. $pages is a plugin table name or a fixed SQL alias. */
+function erics_site_quality_noindex_sql($wpdb, $pages)
+{
+    $kind = erics_site_quality_noindex_kind();
+    $switches = array(
+        'yoast' => "m.meta_key = '_yoast_wpseo_meta-robots-noindex' AND m.meta_value = '1'",
+        'rankmath' => "m.meta_key = 'rank_math_robots' AND m.meta_value LIKE '%\"noindex\"%'",
+        'seopress' => "m.meta_key = '_seopress_robots_index' AND m.meta_value = 'yes'",
+    );
+    $switch = $switches[$kind] ?? '0';
+    return "EXISTS (SELECT 1 FROM {$wpdb->postmeta} m WHERE m.post_id = {$pages}.pid AND
+        ((m.meta_key = '_esq_noindex' AND m.meta_value = 'own') OR ({$switch})))";
 }
 
 function erics_site_quality_pages_table($wpdb)
@@ -457,6 +473,7 @@ function erics_site_quality_exclude($wpdb, array $items, $on)
         }
     }
     if ($keys) {
+        update_option('erics_site_quality_list_revision', microtime(true), false);
         update_option('erics_site_quality_out', sprintf('%.4f', microtime(true)), false);
     }
     return count($keys);
@@ -491,7 +508,27 @@ function erics_site_quality_is_stale(?array $state = null)
  *
  * @return array phase ('posts', 'visits', 'site', 'finish', 'done'), share done (0..1), and the saved state.
  */
-function erics_site_quality_refresh($seconds = 8, $force = false)
+function erics_site_quality_refresh($seconds = 8, $force = false, $reuse_on_force = false)
+{
+    global $wpdb;
+    // A transient alone cannot serialize two requests that both checked it before either
+    // wrote its value. Protect the working totals and baseline with a connection lock.
+    $lock = 'esq_build_' . md5(DB_NAME . '|' . $wpdb->prefix);
+    $locked = $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s,0)', $lock));
+    if ((string) $locked === '0') {
+        $state = erics_site_quality_build_state();
+        return $state + array('share' => erics_site_quality_share($state));
+    }
+    try {
+        return erics_site_quality_refresh_slice($seconds, $force, $reuse_on_force);
+    } finally {
+        if ($locked) {
+            $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock));
+        }
+    }
+}
+
+function erics_site_quality_refresh_slice($seconds, $force, $reuse_on_force)
 {
     global $wpdb;
     $began = time();
@@ -531,6 +568,11 @@ function erics_site_quality_refresh($seconds = 8, $force = false)
             // Which excluded pages the site's days were read without (see erics_site_quality_out_mark()).
             'site_out'  => (string) ($state['site_out'] ?? ''),
             'posts'     => 0,
+            // A live verdict or a Search Console refresh can bypass the freshness timer
+            // without invalidating settled visits. An explicit rebuild still rereads every day.
+            'force_full' => $force && !$reuse_on_force,
+            'baseline'  => $state['baseline'] ?? null,
+            'late'      => $state['late'] ?? -1,
         );
     }
 
@@ -595,10 +637,14 @@ function erics_site_quality_clear($wpdb)
             @unlink($file);
         }
     }
-    foreach (array($daily, $urls, $wpdb->prefix . 'esq_sums', $wpdb->prefix . 'esq_site', $wpdb->prefix . 'esq_live') as $table) {
+    foreach (array($daily, $wpdb->prefix . 'esq_history', $wpdb->prefix . 'esq_base', $urls, $wpdb->prefix . 'esq_readers', $wpdb->prefix . 'esq_edits', $wpdb->prefix . 'esq_sums', $wpdb->prefix . 'esq_site', $wpdb->prefix . 'esq_live') as $table) {
         $wpdb->query("DELETE FROM {$table}");
     }
     delete_option('erics_site_quality_fold');
+    delete_option('erics_site_quality_storage');
+    delete_option('erics_site_quality_late');
+    delete_option('erics_site_quality_pruned');
+    wp_unschedule_hook('erics_site_quality_maintain');
     // The pages by level of past days were read from those visits.
     delete_option('erics_site_quality_levels');
     if ($lock) {
@@ -797,7 +843,7 @@ function erics_site_quality_step_posts($wpdb, array $state)
  * looked and left without touching anything (kind 2). The second kind is the visit that matters most
  * for quality, the reader who arrives, glances and goes back, so it is never left out. Bots (kind 3:
  * automated browsers and programs that say what they are) are not counted.
- * Days sit next to each other in the tallies, so a day is read in one sweep however large the site is.
+ * Within a day read contiguous address ranges. Save the last completed address between calls.
  */
 function erics_site_quality_step_visits($wpdb, array $state)
 {
@@ -805,8 +851,12 @@ function erics_site_quality_step_visits($wpdb, array $state)
     $sums = $wpdb->prefix . 'esq_sums';
 
     if ($state['cursor'] === '') {
-        $wpdb->query("DELETE FROM {$sums}");
-        $state['cursor'] = (string) $state['since'];
+        if ($wpdb->query("DELETE FROM {$sums}") === false) {
+            $state['halt'] = 1;
+            return $state;
+        }
+        unset($state['visit_after']);
+        erics_site_quality_baseline_start($wpdb, $state);
     }
     if ($state['cursor'] > (string) ($state['until'] ?? gmdate('Y-m-d'))) {
         $state['phase'] = 'site';
@@ -864,16 +914,26 @@ function erics_site_quality_step_visits($wpdb, array $state)
         $cols[] = "{$who}kq";
         $picks[] = 'SUM(' . sprintf($pick, 'LEAST(t0, k0) + LEAST(t1, k1) + LEAST(t2, k2)') . ')';
     }
+    if (isset($state['base_cut']) && $state['cursor'] === $state['base_cut']) {
+        erics_site_quality_baseline_step($wpdb, $state, $cols);
+        return $state;
+    }
     $add = array();
     foreach ($cols as $col) {
         $add[] = "{$col} = {$col} + VALUES({$col})";
     }
-    $added = $wpdb->query($wpdb->prepare(
+    $day = (string) $state['cursor'];
+    $slice = erics_site_quality_visit_slice($wpdb, $day, $state['visit_after'] ?? '');
+    if ($slice === false) {
+        $state['halt'] = 1;
+        return $state;
+    }
+    list($source, $last) = $slice;
+    $added = $wpdb->query(
         "INSERT INTO {$sums} (uh, " . implode(', ', $cols) . ')
-         SELECT uh, ' . implode(', ', $picks) . " FROM {$daily} WHERE day = %s AND bin IN (1, 2) GROUP BY uh
-         ON DUPLICATE KEY UPDATE " . implode(', ', $add),
-        (string) $state['cursor']
-    ));
+         SELECT uh, ' . implode(', ', $picks) . " FROM {$source} daily_rows GROUP BY uh
+         ON DUPLICATE KEY UPDATE " . implode(', ', $add)
+    );
     if ($added === false) {
         // The database refused this day. Better to start the adding up again on the next call than to show figures with a day missing.
         $state['cursor'] = '';
@@ -881,6 +941,11 @@ function erics_site_quality_step_visits($wpdb, array $state)
         return $state;
     }
 
+    if ($last !== null) {
+        $state['visit_after'] = $last;
+        return $state;
+    }
+    unset($state['visit_after']);
     $state['cursor'] = gmdate('Y-m-d', strtotime($state['cursor'] . ' 00:00:00 UTC') + 86400);
     return $state;
 }
@@ -930,7 +995,7 @@ function erics_site_quality_step_site($wpdb, array $state)
             $state['site_to'] = '';
         }
         $state['site_out'] = $mark;
-        $first = $wpdb->get_var("SELECT MIN(day) FROM {$daily}");
+        $first = erics_site_quality_first_day($wpdb);
         if ($first === null) {
             $wpdb->query("DELETE FROM {$site}");
             $state['site_to'] = '';
@@ -962,14 +1027,14 @@ function erics_site_quality_step_site($wpdb, array $state)
         $picks[] = "COALESCE(SUM({$pick}), 0)";
         $set[] = "{$col} = VALUES({$col})";
     }
-    $added = $wpdb->query($wpdb->prepare(
+    $day = (string) $state['cursor'];
+    $source = erics_site_quality_daily_source($wpdb, $wpdb->prepare('day = %s AND bin IN (1,2)', $day), $day);
+    $added = $wpdb->query(
         "INSERT INTO {$site} (day, " . implode(', ', array_keys($cols)) . ')
-         SELECT %s, ' . implode(', ', $picks) . " FROM {$daily} d WHERE day = %s AND bin IN (1, 2)
-           AND NOT EXISTS (SELECT 1 FROM {$out} o WHERE o.uh = d.uh)
-         ON DUPLICATE KEY UPDATE " . implode(', ', $set),
-        (string) $state['cursor'],
-        (string) $state['cursor']
-    ));
+         SELECT ' . $wpdb->prepare('%s', $day) . ', ' . implode(', ', $picks) . " FROM {$source} d
+         WHERE NOT EXISTS (SELECT 1 FROM {$out} o WHERE o.uh = d.uh)
+         ON DUPLICATE KEY UPDATE " . implode(', ', $set)
+    );
     if ($added === false) {
         $state['halt'] = 1;
         return $state;
@@ -986,7 +1051,7 @@ function erics_site_quality_site_series($wpdb, $period)
 {
     $span = erics_site_quality_span((string) $period);
     list($daily) = erics_site_quality_tables($wpdb);
-    $first = $wpdb->get_var("SELECT MIN(day) FROM {$daily}");
+    $first = erics_site_quality_first_day($wpdb);
     if ($first === null) {
         return null;
     }
@@ -1023,11 +1088,9 @@ function erics_site_quality_bots_daily($wpdb, $start, $count)
     list($daily) = erics_site_quality_tables($wpdb);
     $list = array_fill(0, max(0, (int) $count), 0);
     $from = strtotime($start . ' 00:00:00 UTC');
-    $rows = $wpdb->get_results($wpdb->prepare(
-        "SELECT day, SUM(n) AS n FROM {$daily} WHERE uh = UNHEX(%s) AND bin = 3 AND day >= %s GROUP BY day",
-        ERICS_SITE_QUALITY_BOTS_KEY,
-        (string) $start
-    ), ARRAY_A);
+    $where = $wpdb->prepare('uh = UNHEX(%s) AND bin = 3 AND day >= %s', ERICS_SITE_QUALITY_BOTS_KEY, (string) $start);
+    $source = erics_site_quality_daily_source($wpdb, $where, $start, true);
+    $rows = $wpdb->get_results("SELECT day,SUM(n) AS n FROM {$source} x GROUP BY day", ARRAY_A);
     foreach ((array) $rows as $row) {
         $nth = (int) round((strtotime($row['day'] . ' 00:00:00 UTC') - $from) / 86400);
         if (isset($list[$nth])) {
@@ -1110,41 +1173,6 @@ function erics_site_quality_levels_daily()
     return true;
 }
 add_action('erics_site_quality_hourly', 'erics_site_quality_levels_daily', 20);
-
-/**
- * Once a day: the days older than the screen can show (ERICS_SITE_QUALITY_RANGE_DAYS) are deleted, so the tables
- * stop growing once a site has measured for that long. With them go the addresses that are not posts or pages
- * and have no day left. Returns how many daily rows went, or null when this already ran today.
- *
- * At most $most rows go in one run, so a site that has a great many to delete (its scheduled tasks stood still
- * for weeks, say) is not held up by one long delete: the rest goes in the next hourly runs.
- */
-function erics_site_quality_prune($wpdb, $most = 20000)
-{
-    $today = gmdate('Y-m-d');
-    if (get_option('erics_site_quality_pruned') === $today) {
-        return null;
-    }
-    $p = $wpdb->prefix;
-    $most = max(1, (int) $most);
-    $oldest = gmdate('Y-m-d', time() - ERICS_SITE_QUALITY_RANGE_DAYS * DAY_IN_SECONDS);
-    $gone = (int) $wpdb->query($wpdb->prepare("DELETE FROM {$p}esq_daily WHERE day < %s ORDER BY day LIMIT %d", $oldest, $most));
-    if ($gone < $most) {
-        // Nothing older is left: done for today.
-        update_option('erics_site_quality_pruned', $today, false);
-    }
-    if ($gone > 0) {
-        $wpdb->query($wpdb->prepare(
-            "DELETE u FROM {$p}esq_urls u LEFT JOIN {$p}esq_daily d ON d.uh = u.uh WHERE u.pid = 0 AND u.first_day < %s AND d.uh IS NULL",
-            $oldest
-        ));
-    }
-    return $gone;
-}
-add_action('erics_site_quality_hourly', function () {
-    global $wpdb;
-    erics_site_quality_prune($wpdb);
-}, 30);
 
 /**
  * The middle visit's time in whole seconds, written for the database: the same reading as
@@ -1281,21 +1309,26 @@ function erics_site_quality_step_finish($wpdb, array $state)
     $year = function_exists('erics_site_quality_search_year_has') && erics_site_quality_search_year_has() ? 1 : 0;
     if ($google || $linked || $wpdb->get_var("SELECT 1 FROM {$pages} WHERE clicks IS NOT NULL OR idx IS NOT NULL OR yclicks IS NOT NULL OR crawled IS NOT NULL LIMIT 1")) {
         $place = count($said) > 1 ? "NULLIF(FIELD(s.coverage, '" . implode("', '", array_map('esc_sql', array_slice($said, 1))) . "'), 0)" : 'NULL';
+        // Google can omit pages in daily reports. Missing evidence must not become a measured zero.
+        $search_state = get_option('erics_site_quality_search', array());
+        $shown = !empty($search_state['daily']) ? ' AND s.impr > 0' : '';
+        $annual = !empty($search_state['year_daily']) ? ' AND s.yi > 0' : '';
+        $recent = !empty($search_state['year_daily']) ? ' AND s.ri > 0' : '';
         // Written out without placeholders: a phrase may hold a percent sign.
         $wpdb->query(
             "UPDATE {$pages} p LEFT JOIN {$search} s ON s.ph = UNHEX(MD5(p.path))
-             SET p.clicks = IF({$google} = 1, COALESCE(s.clicks, 0), NULL), p.impr = IF({$google} = 1, COALESCE(s.impr, 0), NULL),
+             SET p.clicks = IF({$google} = 1{$shown}, COALESCE(s.clicks, 0), NULL), p.impr = IF({$google} = 1{$shown}, COALESCE(s.impr, 0), NULL),
                  p.idx = IF({$linked} = 1 AND s.checked IS NOT NULL, s.idx, NULL),
                  p.cov = IF({$linked} = 1 AND s.checked IS NOT NULL, {$place}, NULL),
                  p.crawled = IF({$linked} = 1 AND s.checked IS NOT NULL, DATE(s.crawled), NULL),
-                 p.rclicks = IF({$year} = 1, COALESCE(s.rc, 0), NULL), p.yclicks = IF({$year} = 1, COALESCE(s.yc, 0), NULL),
-                 p.yimpr = IF({$year} = 1, COALESCE(s.yi, 0), NULL), p.pos = IF({$year} = 1 AND s.ri > 0, s.pos, NULL)"
+                 p.rclicks = IF({$year} = 1{$recent}, COALESCE(s.rc, 0), NULL), p.yclicks = IF({$year} = 1{$annual}, COALESCE(s.yc, 0), NULL),
+                 p.yimpr = IF({$year} = 1{$annual}, COALESCE(s.yi, 0), NULL), p.pos = IF({$year} = 1 AND s.ri > 0, s.pos, NULL)"
         );
     }
     $state['said'] = $said;
 
     // Whether the measuring has run for the whole period: kept with the build for the screen.
-    $first = $wpdb->get_var("SELECT MIN(day) FROM {$daily}");
+    $first = erics_site_quality_first_day($wpdb);
     $covered = $first !== null && $first <= $state['since'] ? 1 : 0;
 
     // The signs (see erics_site_quality_signs()) are worked out twice: from all visits by people, and from the
@@ -1306,12 +1339,16 @@ function erics_site_quality_step_finish($wpdb, array $state)
     $week = gmdate('Y-m-d', time() - (int) $rules['index_days'] * DAY_IN_SECONDS);
     $aged = gmdate('Y-m-d', time() - (int) $rules['dead_days'] * DAY_IN_SECONDS);
     $out = "({$linked} = 1 AND idx = 2)";
+    // The index column still reports Google's answer. An explicit robots switch is not a rejection.
+    $intentional = erics_site_quality_noindex_sql($wpdb, $pages);
     $placed = '(pos IS NOT NULL AND pos > 0 AND pos <= ' . ((int) $rules['good_place'] * 10) . ')';
     // A person this site timed as coming from Google, in the months the signs speak of. The three days on top are
     // the ones Search Console has not counted yet.
-    $came = function ($days) use ($daily, $pages) {
-        return "EXISTS (SELECT 1 FROM {$daily} g WHERE g.uh = {$pages}.uh AND g.day >= '" . gmdate('Y-m-d', time() - ($days + 3) * DAY_IN_SECONDS)
-            . "' AND g.src = 1 AND g.bin IN (1, 2) AND g.n > 0)";
+    $came = function ($days) use ($daily, $pages, $wpdb) {
+        $since = gmdate('Y-m-d', time() - ($days + 3) * DAY_IN_SECONDS);
+        $where = "g.uh = {$pages}.uh AND g.day >= '{$since}' AND g.src = 1 AND g.bin IN (1,2) AND g.n > 0";
+        return "(EXISTS (SELECT 1 FROM {$daily} g WHERE $where)
+            OR EXISTS (SELECT 1 FROM {$wpdb->prefix}esq_history g WHERE $where))";
     };
     $dead = "({$year} = 1 AND yclicks = 0 AND NOT {$out} AND (pub IS NULL OR pub < '{$aged}') AND NOT " . $came(365) . ')';
     $kept = 'NOT ' . $came(90);
@@ -1321,8 +1358,8 @@ function erics_site_quality_step_finish($wpdb, array $state)
     $named = erics_site_quality_named_pages();
     $usual = "(kind = 'page' AND (path = '" . esc_sql($front) . "'" . ($named ? ' OR pid IN (' . implode(',', $named) . ')' : '') . " OR LOWER(SUBSTRING_INDEX(TRIM(TRAILING '/' FROM path), '/', -1)) IN ('"
         . implode("','", array_map('esc_sql', erics_site_quality_short_by_nature())) . "')))";
-    $signs = function ($score, $quick) use ($out, $placed, $dead, $kept, $year, $low, $good, $week, $rules, $usual) {
-        return "(IF({$out} AND (pub IS NULL OR pub < '{$week}') AND NOT ({$score} IS NOT NULL AND {$score} >= {$good}), 1, 0)
+    $signs = function ($score, $quick) use ($out, $intentional, $placed, $dead, $kept, $year, $low, $good, $week, $rules, $usual) {
+        return "(IF({$out} AND NOT {$intentional} AND (pub IS NULL OR pub < '{$week}') AND NOT ({$score} IS NOT NULL AND {$score} >= {$good}), 1, 0)
             + IF({$score} IS NOT NULL AND ({$score} < {$low} OR COALESCE({$quick}, 0) >= " . (int) $rules['quick_share'] . "), 2, 0)
             + IF({$dead} AND NOT {$placed}, 4, 0)
             + IF({$dead} AND yimpr = 0, 8, 0)

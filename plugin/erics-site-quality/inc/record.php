@@ -656,6 +656,16 @@ function erics_site_quality_judge($raw, $server)
     if ($path === '' || $path[0] !== '/' || strlen($path) > 512 || preg_match('/[\x00-\x20\x7f"<>`{}\\\\]/', $path)) {
         return $none;
     }
+    // A section sample contains a heading-layout hash and two 20-bit masks, never text.
+    $sections = $was = '';
+    if ($version === 3 && $post_id > 0 && isset($data['x'])) {
+        $sections = is_string($data['x']) ? $data['x'] : '';
+        $was = $before && is_string($data['y'] ?? null) ? $data['y'] : '';
+        if (!erics_site_quality_section_valid($sections) || ($was !== '' &&
+            (!erics_site_quality_section_valid($was) || substr($was, 0, 8) !== substr($sections, 0, 8)))) {
+            return $none;
+        }
+    }
     $source = (int) ($data['r'] ?? 0);
     if ($source < 0 || $source > 5) {
         $source = 0;
@@ -766,7 +776,7 @@ function erics_site_quality_judge($raw, $server)
             $weight = $every;
         } else {
             // A later word of a visit: it has to carry the note of exactly what it replaces.
-            $held = erics_site_quality_note_read((string) ($data['k'] ?? ''), $key, $day, $source, $before[1] . ',' . $before[2] . ',' . $before[3]);
+            $held = erics_site_quality_note_read((string) ($data['k'] ?? ''), $key, $day, $source, $before[1] . ',' . $before[2] . ',' . $before[3] . $was);
             if ($held === null || $held[2] < 1) {
                 return $none;
             }
@@ -789,10 +799,14 @@ function erics_site_quality_judge($raw, $server)
     // fa: the first time of a page cached before 0.14.0. Short names: a line of this is written for every message.
     $entry = array('a' => 0, 'fa' => $from_arrival ? 1 : 0, 'c' => $now, 'o' => $before, 'w' => $weight,
         't' => $at, 'd' => $day, 'k' => $key, 'p' => $post_id, 'u' => $path, 's' => $source);
+    if ($sections !== '') {
+        $entry['x'] = $sections;
+        $entry['y'] = $was;
+    }
     if (!$answer) {
         return array('status' => 204, 'body' => '', 'entry' => $entry, 'needs' => $needs);
     }
-    $body = erics_site_quality_note($at, $key, $day, $source, $weight, $now[0], $now[1] . ',' . $now[2] . ',' . $now[3]) . ($checkins ? '' : '!');
+    $body = erics_site_quality_note($at, $key, $day, $source, $weight, $now[0], $now[1] . ',' . $now[2] . ',' . $now[3] . $sections) . ($checkins ? '' : '!');
     return array('status' => 200, 'body' => $body, 'entry' => $entry, 'needs' => $needs);
 }
 
@@ -1280,6 +1294,8 @@ function erics_site_quality_record($wpdb, $raw, $server)
     } else {
         foreach (erics_site_quality_admit($wpdb, array($told['entry'])) as $entry) {
             erics_site_quality_apply($wpdb, $entry);
+            erics_site_quality_note_late($wpdb, array($entry));
+            erics_site_quality_section_write($wpdb, array($entry));
         }
     }
     $GLOBALS['erics_site_quality_body'] = $told['body'];
@@ -1521,6 +1537,8 @@ function erics_site_quality_fold($wpdb, $seconds = 3.0, $lock = null)
                 }
                 erics_site_quality_bots_flush($wpdb, $bots);
             }
+            erics_site_quality_note_late($wpdb, $entries);
+            erics_site_quality_section_write($wpdb, $entries);
             $wpdb->query($wpdb->prepare(
                 "INSERT INTO {$options} (option_name, option_value, autoload) VALUES (%s, %s, 'no') ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)",
                 'erics_site_quality_fold',
@@ -1544,4 +1562,101 @@ function erics_site_quality_fold($wpdb, $seconds = 3.0, $lock = null)
     flock($lock, LOCK_UN);
     fclose($lock);
     return $done;
+}
+
+function erics_site_quality_section_valid($s)
+{
+    if (!is_string($s) || !preg_match('/^[a-f0-9]{18}$/D', $s)) {
+        return false;
+    }
+    $seen = hexdec(substr($s, 8, 5));
+    $next = hexdec(substr($s, 13, 5));
+    return ($next & $seen & ($seen >> 1)) === $next;
+}
+
+/** Coalesce check-ins before writing. A reader returning to the same section adds nothing.
+ * Keep one layout per post per UTC day. Incompatible cached layouts can never multiply rows. */
+function erics_site_quality_section_write($wpdb, $entries)
+{
+    $groups = array();
+    foreach ($entries as $entry) {
+        if (empty($entry['x']) || !erics_site_quality_section_valid($entry['x']) || (int) $entry['p'] <= 0) {
+            continue;
+        }
+        $layout = substr($entry['x'], 0, 8);
+        $key = (int) $entry['p'] . ':' . $entry['d'] . ':' . $layout;
+        foreach (array('x' => 'c', 'y' => 'o') as $field => $visit) {
+            if (empty($entry[$field]) || empty($entry[$visit]) || (int) $entry[$visit][0] === 3) {
+                continue;
+            }
+            if (!isset($groups[$key])) {
+                $groups[$key] = array_fill(0, 42, 0);
+            }
+            $sign = $field === 'x' ? 1 : -1;
+            $weight = $sign * max(1, (int) $entry['w']);
+            $groups[$key][0] += $weight;
+            $groups[$key][1] += $sign;
+            $seen = hexdec(substr($entry[$field], 8, 5));
+            $next = hexdec(substr($entry[$field], 13, 5));
+            for ($i = 0; $i < 20 && ($seen || $next); $i++, $seen >>= 1, $next >>= 1) {
+                if ($seen & 1) {
+                    $groups[$key][2 + 2 * $i] += $weight;
+                }
+                if ($next & 1) {
+                    $groups[$key][3 + 2 * $i] += $weight;
+                }
+            }
+        }
+    }
+    if (!$groups) {
+        return;
+    }
+    $table = $wpdb->prefix . 'esq_readers';
+    $names = array('views', 'samples');
+    for ($i = 0; $i < 20; $i++) {
+        $names[] = "r$i";
+        $names[] = "n$i";
+    }
+    $values = array();
+    foreach ($groups as $key => $delta) {
+        if (!array_filter($delta)) {
+            continue;
+        }
+        list($pid, $day, $layout) = explode(':', $key);
+        if (min($delta) < 0) {
+            // A later message can reclassify a human visit as a bot.
+            $set = array();
+            foreach ($delta as $i => $n) {
+                $col = $names[$i];
+                $set[] = "$col=GREATEST(0,CAST($col AS SIGNED)+($n))";
+            }
+            $wpdb->query($wpdb->prepare("UPDATE $table SET " . implode(',', $set) .
+                ' WHERE pid=%d AND day=%s AND layout=%s', $pid, $day, $layout));
+            continue;
+        }
+        $values[] = $wpdb->prepare('(%d,%s,%s,', $pid, $day, $layout) . implode(',', $delta) . ')';
+    }
+    if ($values) {
+        $update = array();
+        foreach ($names as $col) {
+            $update[] = "$col=IF(layout=VALUES(layout),$col+VALUES($col),$col)";
+        }
+        $wpdb->query("INSERT INTO $table (pid,day,layout," . implode(',', $names) . ') VALUES ' . implode(',', $values)
+            . ' ON DUPLICATE KEY UPDATE ' . implode(',', $update));
+    }
+}
+
+// Normally only today and yesterday can change. A delayed queue can contain older days.
+// Invalidate the saved totals once per affected batch, in the same transaction as the fold.
+function erics_site_quality_note_late($wpdb, $entries)
+{
+    $yesterday = gmdate('Y-m-d', time() - 86400);
+    foreach ($entries as $entry) {
+        if ($entry['d'] < $yesterday) {
+            $table = $wpdb->prefix . 'options';
+            $wpdb->query("INSERT INTO $table (option_name,option_value,autoload) VALUES ('erics_site_quality_late','1','no')
+                ON DUPLICATE KEY UPDATE option_value=option_value+1");
+            break;
+        }
+    }
 }

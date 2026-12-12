@@ -10,7 +10,7 @@
  * page over the last 12 months. A page's level is read from those, not from the chosen days.
  *
  * Google allows 2,000 index checks a day per site, so pages are checked a few at a time, the ones
- * Google never shows first, and each page again after 30 days.
+ * Google rarely shows first, with a share reserved for overdue checks after 30 days.
  */
 
 if (!defined('ABSPATH')) {
@@ -20,6 +20,10 @@ if (!defined('ABSPATH')) {
 require_once __DIR__ . '/google.php';
 require_once __DIR__ . '/pages.php';
 require_once __DIR__ . '/networks.php';
+require_once __DIR__ . '/results.php';
+require_once __DIR__ . '/competing.php';
+require_once __DIR__ . '/changes.php';
+require_once __DIR__ . '/coverage.php';
 
 function erics_site_quality_search_table($wpdb)
 {
@@ -79,37 +83,55 @@ function erics_site_quality_search_ask(array $g, $start, $end)
 {
     $url = erics_site_quality_google_api('search') . '/webmasters/v3/sites/' . rawurlencode($g['property']) . '/searchAnalytics/query';
     $pages = array();
-    for ($from = 0; $from < 200000; $from += 25000) {
-        $answer = erics_site_quality_google_call($url, array(
-            'startDate'  => $start,
-            'endDate'    => $end,
-            'dimensions' => array('page'),
-            'rowLimit'   => 25000,
-            'startRow'   => $from,
-        ));
-        if (is_wp_error($answer)) {
-            return $answer;
+    $answer = erics_site_quality_google_call($url, array(
+        'startDate'  => $start,
+        'endDate'    => $end,
+        'dimensions' => array('page'),
+        'rowLimit'   => 25000,
+        'startRow'   => 0,
+    ));
+    if (is_wp_error($answer)) {
+        return $answer;
+    }
+    if (isset($answer['rows']) ? !is_array($answer['rows']) : !isset($answer['responseAggregationType'])) {
+        return new WP_Error('esq_google_response', 'Missing search report.');
+    }
+    $rows = $answer['rows'] ?? array();
+    // A small WordPress inventory can belong to a much larger Search Console property.
+    // Switch before accumulating additional API pages in PHP, even on the first import.
+    if (count($rows) >= 25000) {
+        update_option('erics_site_quality_search', array('large_property' => true) + erics_site_quality_search_state(), false);
+        return new WP_Error('esq_google_daily', 'The full report will continue in daily batches.');
+    }
+    foreach ($rows as $row) {
+        if (!is_string($row['keys'][0] ?? null) || !wp_parse_url($row['keys'][0], PHP_URL_HOST)
+            || !is_numeric($row['clicks'] ?? null) || !is_numeric($row['impressions'] ?? null) || !is_numeric($row['position'] ?? null)) {
+            return new WP_Error('esq_google_response', 'Incomplete search report.');
         }
-        $rows = (array) ($answer['rows'] ?? array());
-        foreach ($rows as $row) {
-            $path = erics_site_quality_search_path($row['keys'][0] ?? '');
-            if ($path === null) {
-                continue;
-            }
-            // The same page under http, without www, or with something after "?" or "#" counts as one page.
-            if (!isset($pages[$path])) {
-                $pages[$path] = array(0, 0, 0.0);
-            }
-            $shown = (int) round((float) ($row['impressions'] ?? 0));
-            $pages[$path][0] += (int) round((float) ($row['clicks'] ?? 0));
-            $pages[$path][1] += $shown;
-            $pages[$path][2] += (float) ($row['position'] ?? 0) * $shown;
+        $path = erics_site_quality_search_path($row['keys'][0]);
+        if ($path === null) {
+            continue;
         }
-        if (count($rows) < 25000) {
-            break;
+        // The same page under http, without www, or with something after "?" or "#" counts as one page.
+        if (!isset($pages[$path])) {
+            $pages[$path] = array(0, 0, 0.0);
         }
+        $shown = (int) round((float) ($row['impressions'] ?? 0));
+        $pages[$path][0] += (int) round((float) ($row['clicks'] ?? 0));
+        $pages[$path][1] += $shown;
+        $pages[$path][2] += (float) ($row['position'] ?? 0) * $shown;
     }
     return $pages;
+}
+
+// Replace a report only once all pages have arrived. A failed batch leaves the last complete report in place.
+function erics_site_quality_search_write($wpdb, $sql)
+{
+    if ($wpdb->query($sql) === false) {
+        $wpdb->query('ROLLBACK');
+        return false;
+    }
+    return true;
 }
 
 /** True when the last 12 months were fetched in the last 24 hours. */
@@ -149,7 +171,10 @@ function erics_site_quality_search_fetch_year()
         return $earlier;
     }
     $paths = array_keys($recent + $earlier);
-    $wpdb->query("UPDATE {$table} SET rc = 0, ri = 0, pos = 0, yc = 0, yi = 0 WHERE ri > 0 OR yi > 0 OR rc > 0 OR yc > 0");
+    $failure = new WP_Error('esq_search_write', 'Could not save the search report.');
+    if ($wpdb->query('START TRANSACTION') === false || !erics_site_quality_search_write($wpdb, "UPDATE {$table} SET rc = 0, ri = 0, pos = 0, yc = 0, yi = 0 WHERE ri > 0 OR yi > 0 OR rc > 0 OR yc > 0")) {
+        return $failure;
+    }
     foreach (array_chunk($paths, 500) as $part) {
         $values = array();
         foreach ($part as $path) {
@@ -166,12 +191,17 @@ function erics_site_quality_search_fetch_year()
                 $r[1] + $e[1]
             );
         }
-        $wpdb->query(
+        if (!erics_site_quality_search_write($wpdb,
             "INSERT INTO {$table} (ph, path, rc, ri, pos, yc, yi) VALUES " . implode(',', $values)
             . ' ON DUPLICATE KEY UPDATE rc = VALUES(rc), ri = VALUES(ri), pos = VALUES(pos), yc = VALUES(yc), yi = VALUES(yi)'
-        );
+        )) {
+            return $failure;
+        }
     }
-    update_option('erics_site_quality_search', array('year' => time(), 'year_from' => $from, 'year_to' => gmdate('Y-m-d', $end), 'year_pages' => count($paths)) + erics_site_quality_search_state(), false);
+    if (!erics_site_quality_search_write($wpdb, 'COMMIT')) {
+        return $failure;
+    }
+    update_option('erics_site_quality_search', array('year_daily' => false, 'year_limited' => 0, 'year' => time(), 'year_from' => $from, 'year_to' => gmdate('Y-m-d', $end), 'year_pages' => count($paths)) + erics_site_quality_search_state(), false);
     return count($paths);
 }
 
@@ -200,7 +230,7 @@ function erics_site_quality_search_fetch($key)
     }
     if ($start > $end) {
         // A range so recent that Google has counted none of its days yet: there is nothing to ask for.
-        $wpdb->query("UPDATE {$table} SET clicks = 0, impr = 0 WHERE clicks > 0 OR impr > 0");
+        // Leave the previous report untouched. An empty end date hides its figures.
         update_option('erics_site_quality_search', array('period' => $span['key'], 'fetched' => time(), 'start' => '', 'end' => '', 'pages' => 0) + erics_site_quality_search_state(), false);
         return 0;
     }
@@ -209,18 +239,28 @@ function erics_site_quality_search_fetch($key)
         return $pages;
     }
 
-    $wpdb->query("UPDATE {$table} SET clicks = 0, impr = 0 WHERE clicks > 0 OR impr > 0");
+    $failure = new WP_Error('esq_search_write', 'Could not save the search report.');
+    if ($wpdb->query('START TRANSACTION') === false || !erics_site_quality_search_write($wpdb, "UPDATE {$table} SET clicks = 0, impr = 0 WHERE clicks > 0 OR impr > 0")) {
+        return $failure;
+    }
     foreach (array_chunk(array_keys($pages), 500) as $part) {
         $values = array();
         foreach ($part as $path) {
             $values[] = $wpdb->prepare('(UNHEX(MD5(%s)), %s, %d, %d)', $path, $path, $pages[$path][0], $pages[$path][1]);
         }
-        $wpdb->query(
+        if (!erics_site_quality_search_write($wpdb,
             "INSERT INTO {$table} (ph, path, clicks, impr) VALUES " . implode(',', $values)
             . ' ON DUPLICATE KEY UPDATE clicks = VALUES(clicks), impr = VALUES(impr)'
-        );
+        )) {
+            return $failure;
+        }
+    }
+    if (!erics_site_quality_search_write($wpdb, 'COMMIT')) {
+        return $failure;
     }
     update_option('erics_site_quality_search', array(
+        'daily'   => false,
+        'limited' => 0,
         'period'  => $span['key'],
         'fetched' => time(),
         'start'   => $start,
@@ -245,39 +285,54 @@ function erics_site_quality_inspect_budget($spend = 0)
     return max(0, 1800 - (int) $used['n']);
 }
 
+// Share the allowance between discovery and overdue rechecks. A page that
+// ranks well must not slip behind every newer low-impression page forever.
+function erics_site_quality_inspection_queue($wpdb, $budget)
+{
+    $pages = erics_site_quality_pages_table($wpdb);
+    $table = erics_site_quality_search_table($wpdb);
+    $from = "FROM $pages p LEFT JOIN $table s ON s.ph=UNHEX(MD5(p.path)) WHERE COALESCE(s.retry_at,0)<=UNIX_TIMESTAMP()";
+    $fresh = $wpdb->get_col("SELECT p.path $from AND s.checked IS NULL
+        ORDER BY COALESCE(s.impr,0), p.visits DESC, p.path, p.uh LIMIT 80");
+    $old = $wpdb->get_col($wpdb->prepare("SELECT p.path $from AND s.checked < %s
+        ORDER BY s.checked, p.uh LIMIT 80", gmdate('Y-m-d H:i:s', time() - 30 * DAY_IN_SECONDS)));
+    $paths = array();
+    for ($i = 0; $i < min($budget, 80) && ($fresh || $old); $i++) {
+        $paths[] = $old && (!$fresh || ($budget - $i) % 5 === 1) ? array_shift($old) : array_shift($fresh);
+    }
+    return array_unique($paths);
+}
+
 /**
  * Asks Google about pages for up to $seconds: is each one in the index, and if not, why.
  * Returns how many listed pages still wait for their first check.
  */
-function erics_site_quality_inspect_some($seconds = 8)
+function erics_site_quality_inspect_some($seconds = 8, &$changed = null)
 {
+    $changed = false;
     global $wpdb;
     $g = erics_site_quality_google();
     $table = erics_site_quality_search_table($wpdb);
     $pages = erics_site_quality_pages_table($wpdb);
-    $waiting = "SELECT COUNT(*) FROM {$pages} p LEFT JOIN {$table} s ON s.ph = UNHEX(MD5(p.path)) WHERE s.checked IS NULL";
-    if (!$g) {
+    $waiting = "SELECT COUNT(*) FROM {$pages} p LEFT JOIN {$table} s ON s.ph = UNHEX(MD5(p.path)) WHERE s.checked IS NULL AND COALESCE(s.retry_at,0) <= UNIX_TIMESTAMP()";
+    if (!$g || get_transient('erics_site_quality_inspect_pause')) {
         return 0;
     }
     $deadline = microtime(true) + max(1, (float) $seconds);
+    $sent = 0;
     $url = erics_site_quality_google_api('inspect') . '/v1/urlInspection/index:inspect';
     $home = erics_site_quality_origin();
 
     while (microtime(true) < $deadline && erics_site_quality_inspect_budget() > 0) {
-        // Never checked first, and among those the pages Google shows least; then pages last checked over 30 days ago.
-        $paths = $wpdb->get_col($wpdb->prepare(
-            "SELECT p.path FROM {$pages} p LEFT JOIN {$table} s ON s.ph = UNHEX(MD5(p.path))
-             WHERE s.checked IS NULL OR s.checked < %s
-             ORDER BY (s.checked IS NULL) DESC, COALESCE(s.impr, 0) ASC, p.visits DESC, p.path ASC LIMIT 10",
-            gmdate('Y-m-d H:i:s', time() - 30 * DAY_IN_SECONDS)
-        ));
+        $paths = erics_site_quality_inspection_queue($wpdb, erics_site_quality_inspect_budget());
         if (!$paths) {
             break;
         }
         foreach ($paths as $path) {
-            if (microtime(true) >= $deadline || erics_site_quality_inspect_budget() < 1) {
+            if (($sent && microtime(true) >= $deadline) || erics_site_quality_inspect_budget() < 1) {
                 break 2;
             }
+            $sent++;
             $answer = erics_site_quality_google_call($url, array(
                 'inspectionUrl' => $home . $path,
                 'siteUrl'       => $g['property'],
@@ -295,19 +350,30 @@ function erics_site_quality_inspect_some($seconds = 8)
                     erics_site_quality_inspect_budget(5000);
                     break 2;
                 }
-                if ($answer->get_error_code() === 'esq_google_401') {
-                    break 2;
+                if (in_array($answer->get_error_code(), array('esq_google_400', 'esq_google_404'), true)) {
+                    // An invalid individual URL must not block every other page behind it.
+                    $ok = $wpdb->query($wpdb->prepare("INSERT INTO {$table} (ph,path,retry_at)
+                        VALUES (UNHEX(MD5(%s)),%s,%d) ON DUPLICATE KEY UPDATE retry_at=VALUES(retry_at)",
+                        $path, $path, time() + DAY_IN_SECONDS));
+                    if ($ok !== false) {
+                        continue;
+                    }
                 }
-                // Google could not answer for this address: note it as checked so the queue moves on.
-                $status = array('verdict' => '', 'coverageState' => '');
-            } else {
-                $status = (array) ($answer['inspectionResult']['indexStatusResult'] ?? array());
+                // A failed request says nothing about indexing. Pause the worker instead of retrying
+                // the same URL repeatedly in this dashboard session or replacing a valid result.
+                set_transient('erics_site_quality_inspect_pause', 1, 15 * MINUTE_IN_SECONDS);
+                return 0;
+            }
+            $status = $answer['inspectionResult']['indexStatusResult'] ?? array();
+            if (!in_array($status['verdict'] ?? '', array('PASS', 'NEUTRAL', 'FAIL'), true)) {
+                set_transient('erics_site_quality_inspect_pause', 1, 15 * MINUTE_IN_SECONDS);
+                return 0;
             }
             $crawl = empty($status['lastCrawlTime']) ? null : gmdate('Y-m-d H:i:s', (int) strtotime($status['lastCrawlTime']));
-            $wpdb->query($wpdb->prepare(
+            $ok = $wpdb->query($wpdb->prepare(
                 "INSERT INTO {$table} (ph, path, checked, idx, coverage, crawled, canonical)
                  VALUES (UNHEX(MD5(%s)), %s, %s, %d, %s, " . ($crawl === null ? 'NULL' : "'" . esc_sql($crawl) . "'") . ", %s)
-                 ON DUPLICATE KEY UPDATE checked = VALUES(checked), idx = VALUES(idx), coverage = VALUES(coverage),
+                 ON DUPLICATE KEY UPDATE retry_at = 0, checked = VALUES(checked), idx = VALUES(idx), coverage = VALUES(coverage),
                     crawled = VALUES(crawled), canonical = VALUES(canonical)",
                 $path,
                 $path,
@@ -317,6 +383,11 @@ function erics_site_quality_inspect_some($seconds = 8)
                 substr((string) ($status['coverageState'] ?? ''), 0, 190),
                 substr((string) ($status['googleCanonical'] ?? ''), 0, 512)
             ));
+            if ($ok === false) {
+                set_transient('erics_site_quality_inspect_pause', 1, 15 * MINUTE_IN_SECONDS);
+                return 0;
+            }
+            $changed = true;
         }
     }
     return (int) $wpdb->get_var($waiting);
@@ -335,10 +406,48 @@ function erics_site_quality_search_work($seconds = 8)
     if (!erics_site_quality_google()) {
         return array('left' => 0, 'changed' => false);
     }
+    // Cron, multiple admin tabs and the CLI must not advance the same day twice.
+    $lock = 'esq_google_' . md5(DB_NAME . '|' . $wpdb->prefix);
+    if (!$wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s,0)', $lock))) {
+        return array('left' => 0, 'changed' => false, 'error' => 'esq_google_busy');
+    }
+    try {
+        return erics_site_quality_search_slice($seconds);
+    } catch (Throwable $error) {
+        $wpdb->query('ROLLBACK');
+        return array('left' => 0, 'changed' => false, 'error' => 'esq_search_write');
+    } finally {
+        $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock));
+    }
+}
+
+function erics_site_quality_search_slice($seconds)
+{
+    global $wpdb;
     $days = erics_site_quality_span()['key'];
-    if (!erics_site_quality_search_fresh($days)) {
+    $year = erics_site_quality_search_fresh($days);
+    if ((!$year || !erics_site_quality_search_year_fresh()) && erics_site_quality_large_search($wpdb)) {
+        if ($year && erics_site_quality_inspect_budget() > 0 && !get_transient('erics_site_quality_inspect_pause')
+            && !get_transient('erics_site_quality_backfill_checks')) {
+            set_transient('erics_site_quality_backfill_checks', 1, 5 * MINUTE_IN_SECONDS);
+            $checks = erics_site_quality_index_slice($seconds);
+            if ($checks['changed']) {
+                $checks['left'] = 1;
+                return $checks;
+            }
+        }
+        $result = erics_site_quality_coverage_slice(erics_site_quality_google(), $days, $year, $seconds);
+        if (($result['error'] ?? '') === 'esq_google_paused') {
+            return erics_site_quality_index_slice($seconds);
+        }
+        return $result;
+    }
+    if (!$year) {
         $got = erics_site_quality_search_fetch($days);
         if (is_wp_error($got)) {
+            if ($got->get_error_code() === 'esq_google_daily') {
+                return array('left' => 1, 'changed' => false, 'step' => 'figures');
+            }
             return array('left' => 0, 'changed' => false, 'error' => $got->get_error_code());
         }
         return array('left' => 1, 'changed' => true) + erics_site_quality_search_next($wpdb);
@@ -347,15 +456,22 @@ function erics_site_quality_search_work($seconds = 8)
     if (!erics_site_quality_search_year_fresh()) {
         $got = erics_site_quality_search_fetch_year();
         if (is_wp_error($got)) {
+            if ($got->get_error_code() === 'esq_google_daily') {
+                return array('left' => 1, 'changed' => false, 'step' => 'figures');
+            }
             return array('left' => 0, 'changed' => false, 'error' => $got->get_error_code());
         }
         return array('left' => 1, 'changed' => true) + erics_site_quality_search_next($wpdb);
     }
-    $table = erics_site_quality_search_table($wpdb);
-    $before = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$table} WHERE checked IS NOT NULL");
-    $left = erics_site_quality_inspect_some($seconds);
-    $after = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$table} WHERE checked IS NOT NULL");
-    return array('left' => erics_site_quality_inspect_budget() > 0 ? $left : 0, 'changed' => $after > $before)
+    return erics_site_quality_index_slice($seconds);
+}
+
+function erics_site_quality_index_slice($seconds)
+{
+    global $wpdb;
+    $changed = false;
+    $left = erics_site_quality_inspect_some($seconds, $changed);
+    return array('left' => erics_site_quality_inspect_budget() > 0 ? $left : 0, 'changed' => $changed)
         + erics_site_quality_search_next($wpdb, $left);
 }
 
@@ -371,7 +487,7 @@ function erics_site_quality_search_next($wpdb, $left = null)
     $pages = erics_site_quality_pages_table($wpdb);
     if ($left === null) {
         $table = erics_site_quality_search_table($wpdb);
-        $left = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$pages} p LEFT JOIN {$table} s ON s.ph = UNHEX(MD5(p.path)) WHERE s.checked IS NULL");
+        $left = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$pages} p LEFT JOIN {$table} s ON s.ph = UNHEX(MD5(p.path)) WHERE s.checked IS NULL AND COALESCE(s.retry_at,0) <= UNIX_TIMESTAMP()");
     }
     // Out of checks for today: the rest waits for tomorrow's hourly task, and the sign goes quiet.
     if ($left < 1 || erics_site_quality_inspect_budget() < 1) {
@@ -388,6 +504,9 @@ function erics_site_quality_search_row($wpdb, $path)
         'SELECT clicks, impr, checked, idx, coverage, crawled, canonical FROM ' . erics_site_quality_search_table($wpdb) . ' WHERE ph = UNHEX(MD5(%s))',
         (string) $path
     ), ARRAY_A);
+    if ($row && !$row['impr'] && !empty(erics_site_quality_search_state()['daily'])) {
+        $row['clicks'] = $row['impr'] = null;
+    }
     return $row ?: null;
 }
 
@@ -400,13 +519,13 @@ function erics_site_quality_search_due($wpdb)
     if (!erics_site_quality_search_fresh(erics_site_quality_span()['key']) || !erics_site_quality_search_year_fresh()) {
         return true;
     }
-    if (erics_site_quality_inspect_budget() < 1) {
+    if (get_transient('erics_site_quality_inspect_pause') || erics_site_quality_inspect_budget() < 1) {
         return false;
     }
     $table = erics_site_quality_search_table($wpdb);
     $pages = erics_site_quality_pages_table($wpdb);
     return (bool) $wpdb->get_var($wpdb->prepare(
-        "SELECT 1 FROM {$pages} p LEFT JOIN {$table} s ON s.ph = UNHEX(MD5(p.path)) WHERE s.checked IS NULL OR s.checked < %s LIMIT 1",
+        "SELECT 1 FROM {$pages} p LEFT JOIN {$table} s ON s.ph = UNHEX(MD5(p.path)) WHERE (s.checked IS NULL OR s.checked < %s) AND COALESCE(s.retry_at,0) <= UNIX_TIMESTAMP() LIMIT 1",
         gmdate('Y-m-d H:i:s', time() - 30 * DAY_IN_SECONDS)
     ));
 }
@@ -415,12 +534,12 @@ function erics_site_quality_search_due($wpdb)
 function erics_site_quality_search_first_pass()
 {
     global $wpdb;
-    if (erics_site_quality_inspect_budget() < 1) {
+    if (get_transient('erics_site_quality_inspect_pause') || erics_site_quality_inspect_budget() < 1) {
         return false;
     }
     $table = erics_site_quality_search_table($wpdb);
     $pages = erics_site_quality_pages_table($wpdb);
-    return (bool) $wpdb->get_var("SELECT 1 FROM {$pages} p LEFT JOIN {$table} s ON s.ph = UNHEX(MD5(p.path)) WHERE s.checked IS NULL LIMIT 1");
+    return (bool) $wpdb->get_var("SELECT 1 FROM {$pages} p LEFT JOIN {$table} s ON s.ph = UNHEX(MD5(p.path)) WHERE s.checked IS NULL AND COALESCE(s.retry_at,0) <= UNIX_TIMESTAMP() LIMIT 1");
 }
 
 /**
@@ -455,7 +574,7 @@ add_action('erics_site_quality_hourly', function () {
         return;
     }
     if (!empty($work['changed'])) {
-        erics_site_quality_refresh(20, true);
+        erics_site_quality_refresh(20, true, true);
     }
 });
 
@@ -480,6 +599,6 @@ add_action('erics_site_quality_google_more', function ($last = 0, $until = 0, $c
     if ($more) {
         erics_site_quality_search_session($until, $changed);
     } elseif ($changed) {
-        erics_site_quality_refresh(20, true);
+        erics_site_quality_refresh(20, true, true);
     }
 }, 10, 3);

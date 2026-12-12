@@ -27,7 +27,27 @@ function erics_site_quality_plan_note($wpdb, $text)
     $text = trim((string) preg_replace('/\s+/u', ' ', wp_strip_all_tags((string) $text)));
     $text = function_exists('mb_substr') ? mb_substr($text, 0, 190) : substr($text, 0, 190);
     $kept = $wpdb->strip_invalid_text_for_column($wpdb->prefix . 'esq_plan', 'note', $text);
-    return is_string($kept) ? $kept : '';
+    return is_string($kept) ? $kept : false;
+}
+
+// Keep the display-period figures before a management action removes the summary row.
+// Keep Google's own start/end separately, since its last available day can be earlier.
+function erics_site_quality_capture_plan($wpdb, $in, $now)
+{
+    $state = erics_site_quality_build_state();
+    $search = get_option('erics_site_quality_search', array());
+    $dates = array('from' => $state['shown_from'] ?? null, 'to' => $state['shown_to'] ?? null);
+    if (isset($state['shown']) && ($search['period'] ?? '') === $state['shown']) {
+        $dates += array('googleFrom' => $search['start'] ?? null, 'googleTo' => $search['end'] ?? null);
+    }
+    $prefix = $wpdb->prepare('%s', substr(wp_json_encode($dates), 0, -1));
+    $plan = $wpdb->prefix . 'esq_plan';
+    $pages = erics_site_quality_pages_table($wpdb);
+    return $wpdb->query("UPDATE {$plan} pl JOIN {$pages} p ON p.uh = pl.uh
+        SET pl.was = p.score, pl.gwas = p.gscore, pl.captured = " . (int) $now . ",
+            pl.path = p.path, pl.snapshot = CONCAT({$prefix}, ',\"visits\":', p.visits, ',\"google\":', p.google,
+                ',\"clicks\":', IFNULL(CAST(p.clicks AS CHAR), 'null'), '}')
+        WHERE pl.done = 0 AND pl.captured = 0 AND pl.uh IN {$in}") !== false;
 }
 
 /**
@@ -36,7 +56,7 @@ function erics_site_quality_plan_note($wpdb, $text)
  * $what  'set' ($value is the plan, 1 to 5; a plan that is marked done is left as it is), 'note' ($value is the
  *        note; an empty one takes the note away), 'done' (keeps today and the page's score), 'undone' (the way
  *        back from 'done'), 'clear' (the page has no plan and no note any more)
- * @return int how many pages were named
+ * @return int|false how many pages were named, or false on a write failure
  */
 function erics_site_quality_plan($wpdb, array $items, $what, $value = '')
 {
@@ -53,34 +73,60 @@ function erics_site_quality_plan($wpdb, array $items, $what, $value = '')
         $named[md5($pid > 0 ? 'p:' . $pid : 'u:' . $path)] = array(max(0, $pid), $path);
     }
     $plan = $wpdb->prefix . 'esq_plan';
-    $pages = erics_site_quality_pages_table($wpdb);
     $now = time();
     $kind = (int) $value;
     if ($what === 'set' && !isset(erics_site_quality_plans()[$kind])) {
         return 0;
     }
     $note = $what === 'note' ? erics_site_quality_plan_note($wpdb, $value) : '';
-    foreach (array_chunk(array_keys($named), 500) as $part) {
-        $in = "(UNHEX('" . implode("'), UNHEX('", $part) . "'))";
-        if ($what === 'set' || ($what === 'note' && $note !== '')) {
-            $rows = array();
-            foreach ($part as $uh) {
-                $rows[] = $wpdb->prepare('(UNHEX(%s), %d, %s, %d, %s, %d)', $uh, $named[$uh][0], $named[$uh][1], $what === 'set' ? $kind : 6, $note, $now);
-            }
-            $wpdb->query("INSERT INTO {$plan} (uh, pid, path, plan, note, at) VALUES " . implode(', ', $rows) . ' ON DUPLICATE KEY UPDATE '
-                . ($what === 'set' ? 'plan = IF(done = 0, VALUES(plan), plan), at = IF(done = 0, VALUES(at), at)' : 'note = VALUES(note)')
-                . ', pid = VALUES(pid), path = VALUES(path)');
-        } elseif ($what === 'note') {
-            $wpdb->query("DELETE FROM {$plan} WHERE plan = 6 AND uh IN {$in}");
-            $wpdb->query("UPDATE {$plan} SET note = '' WHERE uh IN {$in}");
-        } elseif ($what === 'done') {
-            $wpdb->query("UPDATE {$plan} pl LEFT JOIN {$pages} p ON p.uh = pl.uh SET pl.done = {$now}, pl.was = p.score, pl.gwas = p.gscore WHERE pl.done = 0 AND pl.uh IN {$in}");
-        } elseif ($what === 'undone') {
-            $wpdb->query("UPDATE {$plan} SET done = 0, was = NULL, gwas = NULL WHERE uh IN {$in}");
-        } elseif ($what === 'clear') {
-            $wpdb->query("DELETE FROM {$plan} WHERE uh IN {$in}");
-        }
+    if ($note === false || !$named || !erics_site_quality_plan_ready($wpdb) || $wpdb->query('START TRANSACTION') === false) {
+        return false;
     }
+    $write = function ($sql) use ($wpdb) {
+        if ($wpdb->query($sql) === false) {
+            throw new RuntimeException('Plan write failed');
+        }
+    };
+    try {
+        foreach (array_chunk(array_keys($named), 500) as $part) {
+            $in = "(UNHEX('" . implode("'), UNHEX('", $part) . "'))";
+            if ($what === 'set' || ($what === 'note' && $note !== '')) {
+                $rows = array();
+                foreach ($part as $uh) {
+                    $rows[] = $wpdb->prepare('(UNHEX(%s), %d, %s, %d, %s, %d)', $uh, $named[$uh][0], $named[$uh][1], $what === 'set' ? $kind : 6, $note, $now);
+                }
+                $write("INSERT INTO {$plan} (uh, pid, path, plan, note, at) VALUES " . implode(', ', $rows) . ' ON DUPLICATE KEY UPDATE '
+                    . ($what === 'set' ? 'target = IF(done = 0 AND captured = 0 AND plan <> VALUES(plan), 0, target), plan = IF(done = 0, VALUES(plan), plan), at = IF(done = 0, VALUES(at), at)' : 'note = VALUES(note)')
+                    . ', pid = VALUES(pid), path = VALUES(path)');
+            } elseif ($what === 'note') {
+                $write("DELETE FROM {$plan} WHERE plan = 6 AND uh IN {$in}");
+                $write("UPDATE {$plan} SET note = '' WHERE uh IN {$in}");
+            } elseif ($what === 'done') {
+                if (!erics_site_quality_capture_plan($wpdb, $in, $now)) {
+                    throw new RuntimeException('Plan snapshot failed');
+                }
+                $target = max(0, (int) $value);
+                if ($target && (get_post_status($target) !== 'publish' || !is_post_type_viewable(get_post_type($target)))) {
+                    throw new RuntimeException('Destination is unavailable');
+                }
+                $write("UPDATE {$plan} SET done = {$now}, due = 0, outcome = NULL,
+                    target = IF(target = 0 AND {$target} > 0 AND pid <> {$target} AND plan IN (2,3), {$target}, target)
+                    WHERE done = 0 AND uh IN {$in}");
+            } elseif ($what === 'undone') {
+                $write("UPDATE {$plan} pl LEFT JOIN {$wpdb->prefix}esq_pages p ON p.uh = pl.uh
+                    SET pl.done = 0, pl.was = IF(p.uh IS NULL,pl.was,NULL), pl.gwas = IF(p.uh IS NULL,pl.gwas,NULL),
+                    pl.captured = IF(p.uh IS NULL,pl.captured,0), pl.snapshot = IF(p.uh IS NULL,pl.snapshot,NULL),
+                    pl.target = IF(p.uh IS NULL,pl.target,0), pl.outcome = NULL, pl.due = 0 WHERE pl.uh IN {$in}");
+            } elseif ($what === 'clear') {
+                $write("DELETE FROM {$plan} WHERE uh IN {$in}");
+            }
+        }
+        $write('COMMIT');
+    } catch (Throwable $e) {
+        $wpdb->query('ROLLBACK');
+        return false;
+    }
+    update_option('erics_site_quality_list_revision', microtime(true), false);
     return count($named);
 }
 
@@ -100,12 +146,12 @@ function erics_site_quality_plans_apart($wpdb)
     $pages = erics_site_quality_pages_table($wpdb);
     $rows = $wpdb->get_results(
         "SELECT pl.pid, pl.path, pl.plan, pl.note, pl.done, pl.was, pl.gwas FROM {$wpdb->prefix}esq_plan pl
-         LEFT JOIN {$pages} p ON p.uh = pl.uh WHERE p.uh IS NULL ORDER BY pl.at DESC, pl.uh ASC LIMIT 2000",
+         LEFT JOIN {$pages} p ON p.uh = pl.uh WHERE p.uh IS NULL ORDER BY pl.at DESC, pl.uh ASC",
         ARRAY_N
     );
     $out = array();
     foreach ((array) $rows as $row) {
-        $out[] = array_merge(array((int) $row[0], (string) $row[1]), erics_site_quality_plan_values($row[2], $row[3], $row[4], $row[5], $row[6]));
+        $out[] = array_merge(array((int) $row[0], (string) $row[1]), erics_site_quality_plan_values($row[2], $row[3], $row[4], $row[4] ? $row[5] : null, $row[4] ? $row[6] : null));
     }
     return $out;
 }

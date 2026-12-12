@@ -67,6 +67,44 @@
     return x;
   }
 
+  // Ordered section exposure is measured only while visible and active. A jump past a
+  // section never marks it as read. Only two small bit masks and a layout hash leave the page.
+  var article, reached = 0, continued = 0, began = [], lastSection = '', sectionTimer = 0;
+  function sections(event) {
+    if (!c.sections || !vis || off || !w.esqSections || d.readyState === 'loading') return;
+    if (sectionTimer) { w.clearTimeout(sectionTimer); sectionTimer = 0; }
+    var now = P.now(), height = w.innerHeight, wait = 0;
+    if (now > until) { began = []; return; }
+    if (article === undefined) {
+      try { article = w.esqSections(d); } catch (err) { article = null; }
+    }
+    if (!article) return;
+    var nodes = article.nodes, top = nodes[0].getBoundingClientRect().top, bottom, i;
+    for (i = 0; i < nodes.length; i++, top = bottom) {
+      bottom = (nodes[i + 1] || article.end).getBoundingClientRect().top;
+      if (reached & (1 << i)) continue;
+      var span = Math.max(1, bottom - top), shown = Math.min(height, bottom) - Math.max(0, top);
+      var clicked = event && event.isTrusted && event.target && event.target.nodeType === 1 &&
+        (article.start.compareDocumentPosition(event.target) & 4) && (article.end.compareDocumentPosition(event.target) & 2) &&
+        event.clientY >= top && event.clientY < bottom;
+      if (shown < Math.min(height * 0.25, span * 0.5) && !clicked) { began[i] = null; continue; }
+      if (began[i] == null) began[i] = now;
+      var left = Math.min(1800, 600 + 400 * span / Math.max(1, height)) - (now - began[i]);
+      if (clicked || left <= 0) {
+        if (i > 0 && (reached & (1 << (i - 1)))) continued |= 1 << (i - 1);
+        reached |= 1 << i;
+      } else if (!wait || left < wait) wait = left;
+    }
+    if (wait) sectionTimer = w.setTimeout(sections, Math.ceil(wait) + 5);
+  }
+  function mask(value) { return ('00000' + value.toString(16)).slice(-5); }
+  function sample() { return article ? article.layout + mask(reached) + mask(continued) : ''; }
+  if (c.sections) {
+    d.addEventListener('DOMContentLoaded', function () { sections(); });
+    w.addEventListener('resize', function () { sections(); });
+    w.addEventListener('click', sections, { passive: true, capture: true });
+  }
+
   // How far down the reader got, measured against the end of the content.
   function depth() {
     // This script sits at the top of the page and runs before the page below it exists. A reading taken
@@ -92,7 +130,11 @@
     until = x + IDLE;
     plan();
     if (e.type === 'scroll') {
-      if (x - seenAt > 200) { seenAt = x; depth(); }
+      if (x - seenAt > 200) { seenAt = x; depth(); sections(); }
+      else if (c.sections) {
+        if (sectionTimer) w.clearTimeout(sectionTimer);
+        sectionTimer = w.setTimeout(sections, 205);
+      }
     } else if (e.isTrusted) {
       human = 1;
     }
@@ -102,7 +144,7 @@
   // new tab. A jump within this page is not another page, and a click on anything that is not a link says nothing.
   function follow(e) {
     var u;
-    if (!e.isTrusted) return;
+    if (!e.isTrusted || e.defaultPrevented || (e.type === 'auxclick' && e.button !== 1)) return;
     try {
       if (e.type !== 'submit') {
         u = new w.URL(e.target.closest('a[href],area[href]').href, loc.href);
@@ -157,7 +199,7 @@
   // The collector's answer to the send that said cur: its signed note. "-" (or nothing at all): this visit is not
   // being counted, send no more. An answer that is neither (an error page): what the collector kept is unknown,
   // so nothing more is said rather than risk counting twice. A "!" at the end: no more check-ins, the server is busy.
-  function note(x, cur) {
+  function note(x, cur, snapshot) {
     busy = 0;
     x = typeof x === 'string' ? x.replace(/^"|"$/g, '') : '';
     if (x === '' || x === '-') {
@@ -168,6 +210,7 @@
     if (x.charAt(x.length - 1) === '!') { next = MARKS.length; x = x.slice(0, -1); }
     tok = x;
     prev = cur;
+    lastSection = snapshot;
     // The reader left while that send was on its way: now the collector can be told how the visit ended.
     if (!vis) send();
   }
@@ -180,9 +223,10 @@
     if (!human && old()) return;
     if (s > CAP) s = CAP;
     cur = [human ? 1 : 2, s, far, went];
-    if (prev && prev[0] === cur[0] && prev[1] === cur[1] && prev[2] === cur[2] && prev[3] === cur[3]) return;
+    var snapshot = sample();
+    if (prev && snapshot === lastSection && prev[0] === cur[0] && prev[1] === cur[1] && prev[2] === cur[2] && prev[3] === cur[3]) return;
     if (!day) day = new Date().toISOString().slice(0, 10);
-    body = JSON.stringify({ v: 3, p: c.p || 0, u: loc.pathname, r: src, d: day, c: cur, o: prev, k: tok });
+    body = JSON.stringify({ v: 3, p: c.p || 0, u: loc.pathname, r: src, d: day, c: cur, o: prev, k: tok, x: snapshot || undefined, y: lastSection || undefined });
     id = ++seq;
     if (KA) {
       try {
@@ -190,7 +234,7 @@
         // A send that never got through leaves prev and tok as they were: the next send says it all again.
         w.fetch(c.u, { method: 'POST', body: body, keepalive: true, credentials: 'omit' })
           .then(function (r) { return r.status === 200 ? r.text() : r.status === 204 ? '' : null; })
-          .then(function (x) { if (id === seq) note(x, cur); }, function () { if (id === seq) busy = 0; });
+          .then(function (x) { if (id === seq) note(x, cur, snapshot); }, function () { if (id === seq) busy = 0; });
         return;
       } catch (e) { busy = 0; }
     }
@@ -227,6 +271,7 @@
     mark = P.now();
     until = mark + IDLE;
     depth();
+    sections();
     plan();
   }
 
@@ -234,6 +279,8 @@
     if (vis) {
       count();
       depth();
+      sections();
+      began = [];
       vis = false;
       if (timer) { w.clearTimeout(timer); timer = 0; }
     }
@@ -249,7 +296,7 @@
   var names = ['pointerdown', 'pointermove', 'mousemove', 'keydown', 'wheel', 'touchstart', 'scroll'], i;
   for (i = 0; i < names.length; i++) w.addEventListener(names[i], act, { passive: true, capture: true });
   names = ['click', 'auxclick', 'submit'];
-  for (i = 0; i < 3; i++) w.addEventListener(names[i], follow, { passive: true, capture: true });
+  for (i = 0; i < 3; i++) w.addEventListener(names[i], follow, { passive: true });
   d.addEventListener('visibilitychange', change);
   w.addEventListener('pagehide', hide);
   w.addEventListener('pageshow', function (e) { if (e.persisted) change(); });

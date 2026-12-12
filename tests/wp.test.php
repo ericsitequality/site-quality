@@ -816,6 +816,12 @@ $apart = function () use ($wpdb) {
 };
 $goodScores = array((int) $row($key($good))['score'], (int) $row($key($good))['gscore']);
 $today = (int) gmdate('Ymd');
+$refuse = function ($query) use ($p) {
+    return strpos($query, "INSERT INTO {$p}esq_plan ") === 0 ? '' : $query;
+};
+add_filter('query', $refuse);
+check('plan: a failed insert is reported', erics_site_quality_plan($wpdb, array(array($good, $goodPath)), 'set', 1), false);
+remove_filter('query', $refuse);
 check('plan: nothing is planned to begin with', array($planOf($goodPath), $apart()), array('none', array()));
 check('plan: a post and a list are named', erics_site_quality_plan($wpdb, array(array($good, $goodPath), array(0, '/category/a/'), array(0, 'no-slash'), 'junk'), 'set', 2), 2);
 check('plan: the screen has it with the page\'s row, and the summary is not due again', array($planOf($goodPath), $planOf('/category/a/'), erics_site_quality_is_stale()), array(array(0, 2, '', null, null, null), array(0, 2, '', null, null, null), false));
@@ -1041,7 +1047,13 @@ check('manage: nothing is changed to begin with', $mine(), array());
 $wpdb->query($wpdb->prepare("INSERT IGNORE INTO {$pages} (uh, pid, path, dir) VALUES (UNHEX(MD5(%s)), %d, %s, '/')", 'p:' . $weak, $weak, $weak_path));
 
 // set to draft
+$wpdb->query("UPDATE {$pages} SET score=29, gscore=30, visits=44 WHERE pid={$weak}");
+erics_site_quality_plan($wpdb, array(array($weak, $weak_path)), 'set', 4);
 check('draft: done', erics_site_quality_manage($wpdb, 'draft', array($weak), 0), array('done' => 1, 'refused' => 0));
+erics_site_quality_plan($wpdb, array(array($weak, $weak_path)), 'done');
+$oldPlan = $wpdb->get_row("SELECT was, gwas, snapshot FROM {$p}esq_plan WHERE pid = {$weak}", ARRAY_A);
+check('draft: both scores and visits were saved', array((int) $oldPlan['was'], (int) $oldPlan['gwas'], json_decode($oldPlan['snapshot'], true)['visits']), array(29,30,44));
+erics_site_quality_plan($wpdb, array(array($weak, $weak_path)), 'clear');
 check('draft: the page is a draft, keeps its name, and its address is noted', array(get_post_status($weak), get_post($weak)->post_name, get_post_meta($weak, '_esq_path', true)), array('draft', 'esq-manage-weak-page', $weak_path));
 check('draft: the page leaves the summary at once', (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$pages} WHERE pid = %d", $weak)), 0);
 check('draft: it is listed as changed, in WordPress\'s own word', $mine(), array(array($weak, $weak_path, 1, 'Draft', '')));
@@ -1057,7 +1069,14 @@ check('publish again: a page that was not set to draft here is refused', erics_s
 // redirect to another page: the page is left as it is in WordPress, and only its address leads on
 $wpdb->query($wpdb->prepare("INSERT IGNORE INTO {$pages} (uh, pid, path, dir) VALUES (UNHEX(MD5(%s)), %d, %s, '/')", 'p:' . $weak, $weak, $weak_path));
 $weak_key = erics_site_quality_address_key($weak_path);
+$wpdb->query("UPDATE {$pages} SET score=32, gscore=43, visits=89, clicks=27 WHERE pid={$weak}");
+erics_site_quality_plan($wpdb, array(array($weak, $weak_path)), 'set', 3);
 check('redirect: done', erics_site_quality_manage($wpdb, 'redirect', array($weak), $strong), array('done' => 1, 'refused' => 0));
+erics_site_quality_plan($wpdb, array(array($weak, $weak_path)), 'done');
+$captured = $wpdb->get_row("SELECT * FROM {$p}esq_plan WHERE pid = {$weak}", ARRAY_A);
+$snapshot = json_decode($captured['snapshot'], true);
+check('redirect, then done preserves both scores and metrics', array((int) $captured['was'], (int) $captured['gwas'], (int) $captured['target'], $snapshot['visits'], $snapshot['clicks']), array(32,43,$strong,89,27));
+erics_site_quality_plan($wpdb, array(array($weak, $weak_path)), 'clear');
 check('redirect: the page stays published, is not noted as a draft, and remembers where it points', array(get_post_status($weak), get_post_meta($weak, '_esq_path', true), (int) get_post_meta($weak, '_esq_to', true), erics_site_quality_moved()), array('publish', '', $strong, array($weak_key => $weak)));
 check('redirect: its address leads to the other page', erics_site_quality_redirect_url($weak), get_permalink($strong));
 check('redirect: the page leaves the summary at once', (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$pages} WHERE pid = %d", $weak)), 0);

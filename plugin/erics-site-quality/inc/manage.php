@@ -115,8 +115,9 @@ function erics_site_quality_noindex_set($id, $on, $kind)
  * post: "Remove noindex" is offered for them too. None on a site without one of those plugins: there the only
  * tag this plugin knows of is its own.
  */
-function erics_site_quality_noindex_elsewhere($wpdb, $kind)
+function erics_site_quality_noindex_elsewhere($wpdb, $kind, $ids = null)
 {
+    $scope = $ids === null ? '' : ' AND m.post_id IN (' . implode(',', array_map('intval', $ids ?: array(0))) . ')';
     $switches = array(
         'yoast'    => array('_yoast_wpseo_meta-robots-noindex', "m.meta_value = '1'"),
         'rankmath' => array('rank_math_robots', "m.meta_value LIKE '%%\"noindex\"%%'"),
@@ -128,7 +129,7 @@ function erics_site_quality_noindex_elsewhere($wpdb, $kind)
     list($key, $says) = $switches[$kind];
     return array_map('intval', (array) $wpdb->get_col($wpdb->prepare(
         "SELECT m.post_id FROM {$wpdb->postmeta} m JOIN {$wpdb->posts} p ON p.ID = m.post_id
-         WHERE m.meta_key = %s AND {$says} AND p.post_status = 'publish'
+         WHERE m.meta_key = %s AND {$says} AND p.post_status = 'publish' {$scope}
            AND NOT EXISTS (SELECT 1 FROM {$wpdb->postmeta} n WHERE n.post_id = m.post_id AND n.meta_key = '_esq_noindex')
          ORDER BY m.post_id ASC LIMIT 30000",
         $key
@@ -215,6 +216,14 @@ function erics_site_quality_is_fixed_page($id)
     return get_option('show_on_front') === 'page' && in_array((int) $id, array((int) get_option('page_on_front'), (int) get_option('page_for_posts')), true);
 }
 
+// Protect the baseline before WordPress or another plugin can remove the source row.
+function erics_site_quality_before_action($wpdb, $id)
+{
+    require_once __DIR__ . '/plan.php';
+    $key = "UNHEX('" . md5('p:' . (int) $id) . "')";
+    return erics_site_quality_plan_ready($wpdb) && erics_site_quality_capture_plan($wpdb, "({$key})", time());
+}
+
 /**
  * Does one thing to one page. True when the page is now as asked.
  *
@@ -261,7 +270,7 @@ function erics_site_quality_manage_one($wpdb, $act, $id, $to)
             }
             if ($post->post_status === 'publish') {
                 $path = erics_site_quality_post_path($id);
-                if (is_wp_error(wp_update_post(array('ID' => $id, 'post_status' => 'draft'), true))) {
+                if (!erics_site_quality_before_action($wpdb, $id) || is_wp_error(wp_update_post(array('ID' => $id, 'post_status' => 'draft'), true))) {
                     return false;
                 }
                 update_post_meta($id, '_esq_path', wp_slash($path));
@@ -284,6 +293,9 @@ function erics_site_quality_manage_one($wpdb, $act, $id, $to)
             } elseif (!$ours) {
                 return false;
             }
+            if (!erics_site_quality_before_action($wpdb, $id)) {
+                return false;
+            }
             erics_site_quality_moved_set($id, $to);
             if ((int) get_post_meta($id, '_esq_to', true) !== (int) $to) {
                 return false;
@@ -291,9 +303,10 @@ function erics_site_quality_manage_one($wpdb, $act, $id, $to)
             if ($post->post_status === 'publish') {
                 // Nobody reaches the page any more: it leaves the summary now, as it would at the next build,
                 // and a cached copy of it is dropped so that the address leads on at once.
-                $wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->prefix}esq_pages WHERE pid = %d", $id));
                 clean_post_cache($id);
             }
+            $wpdb->query($wpdb->prepare("UPDATE {$wpdb->prefix}esq_plan SET target = %d WHERE uh = UNHEX(MD5(%s)) AND done = 0", $to, 'p:' . $id));
+            $wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->prefix}esq_pages WHERE pid = %d", $id));
             return true;
         case 'unredirect':
             // The redirect goes and nothing else changes: a draft stays a draft, a published page is reached again.
@@ -301,6 +314,11 @@ function erics_site_quality_manage_one($wpdb, $act, $id, $to)
                 return false;
             }
             erics_site_quality_moved_set($id, 0);
+            if ($post->post_status === 'publish') {
+                erics_site_quality_restore_plan_source($id);
+            } else {
+                $wpdb->query($wpdb->prepare("UPDATE {$wpdb->prefix}esq_plan SET target = 0 WHERE uh = UNHEX(MD5(%s)) AND done = 0", 'p:' . $id));
+            }
             clean_post_cache($id);
             return true;
     }
@@ -342,10 +360,11 @@ function erics_site_quality_manage($wpdb, $act, array $ids, $to = 0)
  * was since published or indexed again in WordPress itself has that note dropped; a redirect stays until it is
  * removed here.
  */
-function erics_site_quality_changed($wpdb)
+function erics_site_quality_changed($wpdb, $ids = null)
 {
+    $scope = $ids === null ? '' : ' AND post_id IN (' . implode(',', array_map('intval', $ids ?: array(0))) . ')';
     $rows = $wpdb->get_results(
-        "SELECT post_id, meta_key, meta_value FROM {$wpdb->postmeta} WHERE meta_key IN ('_esq_path', '_esq_to', '_esq_noindex') ORDER BY post_id ASC LIMIT 30000",
+        "SELECT post_id, meta_key, meta_value FROM {$wpdb->postmeta} WHERE meta_key IN ('_esq_path', '_esq_to', '_esq_noindex') {$scope} ORDER BY post_id ASC LIMIT 30000",
         ARRAY_A
     );
     $by = array();
@@ -399,6 +418,15 @@ function erics_site_quality_changed($wpdb)
     return $out;
 }
 
+// A restored source is live again. Only open plans can take a new baseline.
+function erics_site_quality_restore_plan_source($id)
+{
+    global $wpdb;
+    if (erics_site_quality_plan_ready($wpdb)) {
+        $wpdb->query($wpdb->prepare("UPDATE {$wpdb->prefix}esq_plan SET target = 0, captured = 0, snapshot = NULL, was = NULL, gwas = NULL WHERE uh = UNHEX(MD5(%s)) AND done = 0", 'p:' . $id));
+    }
+}
+
 // A page set to draft here that is published again, from this plugin or in WordPress: our note of the draft
 // goes. A redirect it has stays, and goes by the address the page has now.
 add_action('transition_post_status', function ($new, $old, $post) {
@@ -407,6 +435,9 @@ add_action('transition_post_status', function ($new, $old, $post) {
     }
     $to = (int) get_post_meta($post->ID, '_esq_to', true);
     delete_post_meta($post->ID, '_esq_path');
+    if (!$to) {
+        erics_site_quality_restore_plan_source($post->ID);
+    }
     erics_site_quality_moved_set($post->ID, $to);
 }, 10, 3);
 

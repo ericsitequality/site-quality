@@ -130,6 +130,33 @@ foreach ($data['rows'] as $r) {
 $one = $by[$unclicked];
 check('screen: Google\'s own words on the index, with its figures', array($data['about']['said'][$one[13]], $one[11], $one[12], $one[10]), array('Crawled - currently not indexed', 40, 0, 2));
 check('screen: the Google columns of a shown page', array($by[$shown][10], $by[$shown][11], $by[$shown][12]), array(1, 1000, 55));
+// Transient Google failures must not erase the last good inspection or a complete report.
+$badReply = function () use (&$httpCode, &$body) {
+    return array('response' => array('code' => $httpCode), 'body' => $body, 'headers' => array(), 'cookies' => array());
+};
+$wpdb->query($wpdb->prepare("UPDATE {$p}esq_search SET checked = '2020-01-01' WHERE path = %s", $shown));
+$prior = erics_site_quality_search_row($wpdb, $shown);
+add_filter('pre_http_request', $badReply, 99);
+foreach (array(503, 403, 200) as $httpCode) {
+    $body = $httpCode === 200 ? 'not JSON' : '{}';
+    erics_site_quality_inspect_some(2);
+    check('failed inspection keeps previous answer ' . $httpCode, erics_site_quality_search_row($wpdb, $shown), $prior);
+    check('failed inspection pauses retry', (bool) get_transient('erics_site_quality_inspect_pause'), true);
+    delete_transient('erics_site_quality_inspect_pause');
+}
+foreach (array('', 'not JSON', '{}', '{"rows":[{}]}') as $body) {
+    check('damaged report rejected', is_wp_error(erics_site_quality_search_fetch_year()), true);
+    check('damaged report keeps annual clicks', (int) $wpdb->get_var($wpdb->prepare("SELECT yc FROM {$p}esq_search WHERE path = %s", $shown)), 40);
+}
+remove_filter('pre_http_request', $badReply, 99);
+$wpdb->query($wpdb->prepare("UPDATE {$p}esq_search SET checked = UTC_TIMESTAMP() WHERE path = %s", $shown));
+update_post_meta($b['pid'], '_esq_noindex', 'own');
+$build();
+$intentional = $page($unclicked);
+check('intentional noindex keeps the Google answer without the rejection penalty', array((int) $intentional['idx'], (int) $intentional['signs'] & 1, (int) $intentional['gsigns'] & 1), array(2, 0, 0));
+delete_post_meta($b['pid'], '_esq_noindex');
+$build();
+check('the penalty returns when the switch is removed', (int) $page($unclicked)['signs'] & 1, 1);
 touch("$dir/quota");
 $wpdb->query("UPDATE {$p}esq_search SET checked = NULL LIMIT 5");
 $before = count(file("$dir/inspect.log"));
@@ -297,6 +324,64 @@ $overdue(2);
 do_action('erics_site_quality_hourly');
 check('every page has had its first check: back to one key a day, though pages are due again', array($desk['asked'] - $had, $asked() - $log), array(1, 2));
 wp_unschedule_hook('erics_site_quality_google_more');
+
+// Two complete 28-day windows, with an intentionally extreme event day that must be ignored.
+$event = strtotime(gmdate('Y-m-d', time() - 35 * DAY_IN_SECONDS) . ' UTC');
+$dates = erics_site_quality_result_windows($event);
+$probePath = '/esq-result-fixture/';
+$probeId = md5('u:' . $probePath);
+$wpdb->query("DELETE FROM {$p}esq_plan");
+$wpdb->query("DELETE FROM {$p}esq_daily WHERE uh = UNHEX('{$probeId}')");
+$wpdb->query("INSERT INTO {$p}esq_plan (uh, pid, path, plan, note, done) VALUES (UNHEX('{$probeId}'), 0, '{$probePath}', 1, '', {$event})");
+foreach (array(-28 => 5, 0 => 1000, 28 => 6, 29 => 300) as $offset => $amount) {
+    $day = gmdate('Y-m-d', $event + $offset * DAY_IN_SECONDS);
+    $bucket = $offset < 0 ? 't0' : 't7';
+    $wpdb->query("INSERT INTO {$p}esq_daily (day, uh, src, bin, n, {$bucket}) VALUES ('{$day}', UNHEX('{$probeId}'), 1, 1, {$amount}, {$amount})");
+}
+$fixture = function ($pre, $args, $url) use ($dates, $probePath) {
+    if (strpos($url, 'searchAnalytics/query') === false) return $pre;
+    $ask = json_decode($args['body'], true);
+    $range = array($ask['startDate'], $ask['endDate']);
+    $clicks = $range === $dates['before'] ? 50 : ($range === $dates['after'] ? 65 : 0);
+    return array('response' => array('code' => 200), 'body' => json_encode(array('rows' => array(array('keys' => array(home_url($probePath)), 'impressions' => 140, 'position' => 4, 'clicks' => $clicks)))));
+};
+add_filter('pre_http_request', $fixture, 98, 3);
+$key(array('expires' => time() + 3000));
+erics_site_quality_results_work($wpdb, $event + 28 * DAY_IN_SECONDS);
+$res = erics_site_quality_results($wpdb)['u' . $probePath];
+check('results: the last day must finish first', isset($res['after']), false);
+erics_site_quality_results_work($wpdb, time());
+$res = erics_site_quality_results($wpdb)['u' . $probePath];
+check('results: compare full windows without the work day', array($res['before']['all'], $res['after']['google']), array(array('visits'=>5,'score'=>0),array('visits'=>6,'score'=>100)));
+check('results: paired clicks use the exact fixed dates', array($res['before']['clicks'], $res['after']['clicks']), array(50,65));
+check('results: missing rows stay unknown', erics_site_quality_result_clicks(array(), array('/absent/')), null);
+check('results: missing history cannot earn a score', erics_site_quality_result_local($wpdb, array($probeId), $dates['before'], $dates['day'])['all']['score'], null);
+$wpdb->query("DELETE FROM {$p}esq_daily WHERE uh = UNHEX('{$probeId}')");
+erics_site_quality_results_work($wpdb, time() + DAY_IN_SECONDS);
+check('results: comparisons survive retention', erics_site_quality_results($wpdb)['u' . $probePath], $res);
+erics_site_quality_plan($wpdb, array(array(0, $probePath)), 'undone');
+check('results: undo clears fixed comparison', isset(erics_site_quality_results($wpdb)['u' . $probePath]), false);
+erics_site_quality_plan($wpdb, array(array(0, $probePath)), 'clear');
+remove_filter('pre_http_request', $fixture, 98);
+
+// One destination and two source pages represent one intervention. Count the existing audience once.
+$destination = (int) $a['pid'];
+$sourceIds = array(md5('u:/esq-s1/'), md5('u:/esq-s2/'));
+foreach ($sourceIds as $idx => $hash) {
+    $path = '/esq-s' . ($idx + 1) . '/';
+    $wpdb->query("INSERT INTO {$p}esq_plan (uh,pid,path,plan,note,done,target) VALUES (UNHEX('{$hash}'),0,'{$path}',2,'',{$event},{$destination})");
+    $wpdb->query("INSERT INTO {$p}esq_daily (day,uh,src,bin,n,t7) VALUES ('{$dates['before'][0]}',UNHEX('{$hash}'),1,1,8,8)");
+}
+$original = erics_site_quality_result_local($wpdb, array(md5('p:' . $destination)), $dates['before'], $dates['before'][0]);
+erics_site_quality_results_work($wpdb, time());
+$merged = erics_site_quality_results($wpdb);
+check('merged plans share one comparison', $merged['u/esq-s1/']['group'], $merged['u/esq-s2/']['group']);
+check('merge counts destination once and both sources', $merged['u/esq-s1/']['before']['all']['visits'], 16 + $original['all']['visits']);
+check('merge source count', $merged['u/esq-s1/']['sources'], 2);
+foreach ($sourceIds as $hash) {
+    $wpdb->query("DELETE FROM {$p}esq_daily WHERE uh = UNHEX('{$hash}')");
+    $wpdb->query("DELETE FROM {$p}esq_plan WHERE uh = UNHEX('{$hash}')");
+}
 
 delete_option('erics_site_quality_google');
 $build();

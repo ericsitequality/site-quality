@@ -5,7 +5,7 @@
  * Author: Eric Lancheres
  * Author URI: https://ericsitequality.com/
  * Description: Measures how long real people stay on each page. No cookies, no visitor IDs.
- * Version: 0.18.0
+ * Version: 0.23.0
  * Requires at least: 6.0
  * Requires PHP: 7.4
  * License: GPLv2 or later
@@ -18,12 +18,13 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('ERICS_SITE_QUALITY_VERSION', '0.18.0');
+define('ERICS_SITE_QUALITY_VERSION', '0.23.0');
 define('ERICS_SITE_QUALITY_FILE', __FILE__);
 
 require_once __DIR__ . '/inc/schema.php';
 require_once __DIR__ . '/inc/record.php';
 require_once __DIR__ . '/inc/manage.php';
+require_once __DIR__ . '/inc/activity.php';
 
 /**
  * How the plugin names itself on the calls it makes to other servers: its name and version. WordPress's own
@@ -34,12 +35,40 @@ function erics_site_quality_agent()
     return 'SiteQuality/' . ERICS_SITE_QUALITY_VERSION;
 }
 
+function erics_site_quality_plan_ready($wpdb)
+{
+    if (get_option('erics_site_quality_version') === ERICS_SITE_QUALITY_VERSION) {
+        return true;
+    }
+    $columns = $wpdb->get_col("SHOW COLUMNS FROM {$wpdb->prefix}esq_plan");
+    return $wpdb->get_var("SHOW COLUMNS FROM {$wpdb->prefix}esq_search LIKE 'retry_at'")
+        && !array_diff(array('uh', 'pid', 'path', 'plan', 'note', 'at', 'done', 'was', 'gwas', 'captured', 'target', 'snapshot', 'due', 'outcome'), (array) $columns);
+}
+
 function erics_site_quality_install()
 {
     global $wpdb;
     require_once ABSPATH . 'wp-admin/includes/upgrade.php';
-    dbDelta(erics_site_quality_schema($wpdb->prefix, $wpdb->get_charset_collate()));
     $had = (string) get_option('erics_site_quality_version', '');
+    // MariaDB can report existing integer types differently to dbDelta. Avoid rebuilding the
+    // historical tables when only the new report tables and one path index are needed.
+    if (in_array($had, array('0.19.0', '0.20.0', '0.21.0', '0.22.0'), true) && ERICS_SITE_QUALITY_VERSION === '0.23.0' && erics_site_quality_plan_ready($wpdb)) {
+        dbDelta(erics_site_quality_coverage_schema($wpdb->prefix, $wpdb->get_charset_collate()));
+        if ($had !== '0.22.0') {
+            dbDelta(erics_site_quality_storage_schema($wpdb->prefix, $wpdb->get_charset_collate()));
+        }
+        if (version_compare($had, '0.21.0', '<')) {
+            dbDelta(erics_site_quality_activity_schema($wpdb->prefix, $wpdb->get_charset_collate()));
+        }
+        if ($had === '0.19.0') {
+            dbDelta(erics_site_quality_report_schema($wpdb->prefix, $wpdb->get_charset_collate()));
+        }
+        if (!$wpdb->get_var("SHOW INDEX FROM {$wpdb->prefix}esq_pages WHERE Key_name = 'path'")) {
+            $wpdb->query("ALTER TABLE {$wpdb->prefix}esq_pages ADD KEY path (path(150))");
+        }
+    } else {
+        dbDelta(erics_site_quality_schema($wpdb->prefix, $wpdb->get_charset_collate()));
+    }
     // Pages cached before 0.5.0 send the oldest kind of message. After an update from such a version they are
     // accepted for two more days, by which time every cached page has been replaced. A new site has no such pages.
     if ($had === '' || version_compare($had, '0.5.0', '<')) {
@@ -74,7 +103,18 @@ function erics_site_quality_install()
             update_option('erics_site_quality_build', $build, false);
         }
     }
-    update_option('erics_site_quality_version', ERICS_SITE_QUALITY_VERSION, false);
+    // Retry a failed migration on the next admin/cron request. Do not mark a partial install current.
+    $reports = $wpdb->get_col($wpdb->prepare(
+        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND ENGINE = 'InnoDB' AND TABLE_NAME LIKE %s",
+        $wpdb->esc_like($wpdb->prefix . 'esq_') . '%'
+    ));
+    $expected = array_map(function ($name) use ($wpdb) {
+        return $wpdb->prefix . 'esq_' . $name;
+    }, array('scan', 'queries', 'query_pages', 'query_totals', 'shortlist', 'competing', 'edits', 'readers', 'history', 'base', 'gsc_state', 'gsc_inbox', 'gsc_daily', 'gsc_roll'));
+    if (erics_site_quality_plan_ready($wpdb) && !array_diff($expected, $reports)
+        && $wpdb->get_var("SHOW INDEX FROM {$wpdb->prefix}esq_pages WHERE Key_name = 'path'")) {
+        update_option('erics_site_quality_version', ERICS_SITE_QUALITY_VERSION, false);
+    }
     if ($had === '') {
         // A new site: pages a cache saved before today do not carry the measuring script. The screen says so once,
         // and the site's owner clears the cache. The plugin never clears a site's cache itself.
@@ -99,6 +139,9 @@ register_deactivation_hook(__FILE__, function () {
     wp_clear_scheduled_hook('erics_site_quality_hourly');
     wp_unschedule_hook('erics_site_quality_recheck');
     wp_unschedule_hook('erics_site_quality_google_more');
+    wp_unschedule_hook('erics_site_quality_compete');
+    wp_unschedule_hook('erics_site_quality_more_edits');
+    wp_unschedule_hook('erics_site_quality_maintain');
     wp_unschedule_hook('erics_site_quality_updated');
 });
 // After an update, away from any page a person is waiting for: does the light entrance still answer?
@@ -205,9 +248,12 @@ add_action('wp_head', function () {
         'u' => erics_site_quality_endpoint(),
         'p' => is_singular() ? (int) get_queried_object_id() : 0,
     );
+    if ($config['p']) {
+        $config['sections'] = true;
+    }
     // The attributes keep speed plugins from postponing the script until the first click.
     echo '<script nowprocket data-no-optimize="1" data-cfasync="false">window.__esq='
-        . wp_json_encode($config) . ';' . erics_site_quality_script() . "</script>\n";
+        . wp_json_encode($config) . ';' . ($config['p'] ? file_get_contents(__DIR__ . '/assets/sections.js') : '') . erics_site_quality_script() . "</script>\n";
 }, 5);
 
 add_filter('rocket_delay_js_exclusions', function ($patterns) {
@@ -218,7 +264,8 @@ add_filter('rocket_delay_js_exclusions', function ($patterns) {
 
 // An invisible marker at the end of the content, so "reached the end" means the end of the writing.
 add_filter('the_content', function ($content) {
-    if (is_singular() && in_the_loop() && is_main_query() && !is_feed() && erics_site_quality_should_measure()) {
+    if (is_singular() && in_the_loop() && is_main_query() && !is_feed() && (erics_site_quality_should_measure() || erics_site_quality_reader_view())) {
+        $content = '<span id="esq-start" aria-hidden="true" style="display:block;height:0"></span>' . $content;
         $content .= '<span id="esq-end" aria-hidden="true" style="display:block;height:0"></span>';
     }
     return $content;
