@@ -5,7 +5,7 @@
  * Author: Eric Lancheres
  * Author URI: https://ericsitequality.com/
  * Description: Measures how long real people stay on each page. No cookies, no visitor IDs.
- * Version: 0.23.0
+ * Version: 0.23.1
  * Requires at least: 6.0
  * Requires PHP: 7.4
  * License: GPLv2 or later
@@ -18,7 +18,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('ERICS_SITE_QUALITY_VERSION', '0.23.0');
+define('ERICS_SITE_QUALITY_VERSION', '0.23.1');
 define('ERICS_SITE_QUALITY_FILE', __FILE__);
 
 require_once __DIR__ . '/inc/schema.php';
@@ -52,9 +52,11 @@ function erics_site_quality_install()
     $had = (string) get_option('erics_site_quality_version', '');
     // MariaDB can report existing integer types differently to dbDelta. Avoid rebuilding the
     // historical tables when only the new report tables and one path index are needed.
-    if (in_array($had, array('0.19.0', '0.20.0', '0.21.0', '0.22.0'), true) && ERICS_SITE_QUALITY_VERSION === '0.23.0' && erics_site_quality_plan_ready($wpdb)) {
-        dbDelta(erics_site_quality_coverage_schema($wpdb->prefix, $wpdb->get_charset_collate()));
-        if ($had !== '0.22.0') {
+    if (in_array($had, array('0.19.0', '0.20.0', '0.21.0', '0.22.0', '0.23.0'), true) && ERICS_SITE_QUALITY_VERSION === '0.23.1' && erics_site_quality_plan_ready($wpdb)) {
+        if (version_compare($had, '0.23.0', '<')) {
+            dbDelta(erics_site_quality_coverage_schema($wpdb->prefix, $wpdb->get_charset_collate()));
+        }
+        if (version_compare($had, '0.22.0', '<')) {
             dbDelta(erics_site_quality_storage_schema($wpdb->prefix, $wpdb->get_charset_collate()));
         }
         if (version_compare($had, '0.21.0', '<')) {
@@ -113,7 +115,17 @@ function erics_site_quality_install()
     }, array('scan', 'queries', 'query_pages', 'query_totals', 'shortlist', 'competing', 'edits', 'readers', 'history', 'base', 'gsc_state', 'gsc_inbox', 'gsc_daily', 'gsc_roll'));
     if (erics_site_quality_plan_ready($wpdb) && !array_diff($expected, $reports)
         && $wpdb->get_var("SHOW INDEX FROM {$wpdb->prefix}esq_pages WHERE Key_name = 'path'")) {
-        update_option('erics_site_quality_version', ERICS_SITE_QUALITY_VERSION, false);
+        // Let the usual quota-limited worker revisit negative inspections of Unicode paths once.
+        // Preserve the actual inspection and its date until Google returns a replacement.
+        $queued = true;
+        if ($had !== '' && version_compare($had, '0.23.1', '<')) {
+            $queued = $wpdb->query("UPDATE {$wpdb->prefix}esq_search SET retry_at=UNIX_TIMESTAMP()
+                WHERE idx=2 AND checked IS NOT NULL AND retry_at=0
+                AND (LENGTH(path)<>CHAR_LENGTH(path) OR path REGEXP '%[C-Fc-f][0-9A-Fa-f]%[89ABab][0-9A-Fa-f]')");
+        }
+        if ($queued !== false) {
+            update_option('erics_site_quality_version', ERICS_SITE_QUALITY_VERSION, false);
+        }
     }
     if ($had === '') {
         // A new site: pages a cache saved before today do not carry the measuring script. The screen says so once,

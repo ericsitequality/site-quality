@@ -86,8 +86,8 @@ function erics_site_quality_coverage_read($g, &$state, $day)
         return new WP_Error('esq_google_response', 'Invalid daily report.');
     }
     $rows = $reply['rows'] ?? array();
-    $values = array();
-    foreach ($rows as $row) {
+    $paths = array();
+    foreach ($rows as $i => $row) {
         $raw = $row['keys'][0] ?? null;
         if (!is_string($raw) || !wp_parse_url($raw, PHP_URL_HOST)
             || !is_numeric($row['clicks'] ?? null) || !is_numeric($row['impressions'] ?? null)
@@ -98,6 +98,17 @@ function erics_site_quality_coverage_read($g, &$state, $day)
         if ($path === null) {
             continue;
         }
+        $paths[$i] = $path;
+    }
+    $aliases = erics_site_quality_search_aliases($paths);
+    if (is_wp_error($aliases)) {
+        return $aliases;
+    }
+    $values = array();
+    foreach ($paths as $i => $path) {
+        $row = $rows[$i];
+        $raw = $row['keys'][0];
+        $path = $aliases[$path] ?? $path;
         $shown = (int) round($row['impressions']);
         $values[] = $wpdb->prepare('(UNHEX(%s),%s,UNHEX(%s),%d,%d,%f)',
             md5($raw), $path, md5($path), round($row['clicks']), $shown, $row['position'] * $shown);

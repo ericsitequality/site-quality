@@ -54,6 +54,74 @@ function erics_site_quality_search_path($url)
     return $path === '' ? '/' : substr($path, 0, 512);
 }
 
+/**
+ * Alternate spellings of the same path. Never decode a separator, a literal
+ * percent or a plus. Only valid non-ASCII UTF-8 can become literal text.
+ * WordPress usually writes lowercase escapes. Preserve all other case.
+ */
+function erics_site_quality_search_forms($path)
+{
+    if (!preg_match('/%[0-9a-f]{2}|[\x80-\xff]/i', $path)) {
+        return array($path);
+    }
+    $encoded = preg_replace_callback('/%[0-9a-f]{2}|[\x80-\xff]+/i', static function ($m) {
+        return $m[0][0] === '%' ? strtoupper($m[0]) : rawurlencode($m[0]);
+    }, $path);
+    $lower = preg_replace_callback('/%[0-9A-F]{2}/', static function ($m) {
+        return strtolower($m[0]);
+    }, $encoded);
+    $literal = preg_replace_callback('/(?:%[89A-F][0-9A-F])+/', static function ($m) {
+        $bytes = rawurldecode($m[0]);
+        return preg_match('//u', $bytes) ? $bytes : $m[0];
+    }, $encoded);
+    return array_values(array_unique(array($path, $encoded, $lower, $literal)));
+}
+
+/**
+ * Bind a Google report to existing WordPress paths, without renaming URLs or
+ * changing the visitor, post or plan keys. Query only encoded paths, in batches.
+ * MySQL may compare case/accent insensitively. Check the exact bytes in PHP.
+ */
+function erics_site_quality_search_aliases($paths, $local = null)
+{
+    global $wpdb;
+    $aliases = array();
+    foreach (array_chunk(array_unique($paths), 200) as $part) {
+        $candidates = $keys = array();
+        foreach ($part as $path) {
+            $forms = erics_site_quality_search_forms($path);
+            if (count($forms) > 1) {
+                $candidates[$path] = $forms;
+                foreach ($forms as $form) {
+                    $keys[$form] = true;
+                }
+            }
+        }
+        if (!$candidates) {
+            continue;
+        }
+        if ($local === null) {
+            $in = implode(',', array_fill(0, count($keys), '%s'));
+            $rows = $wpdb->get_col($wpdb->prepare("SELECT path FROM {$wpdb->prefix}esq_pages WHERE path IN ($in)", array_keys($keys)));
+            if ($wpdb->last_error) {
+                return new WP_Error('esq_search_write', 'Could not match Search Console URLs.');
+            }
+        } else {
+            $rows = $local;
+        }
+        $known = array_fill_keys($rows, true);
+        foreach ($candidates as $path => $forms) {
+            if (!isset($known[$path])) {
+                $matches = array_intersect_key(array_flip($forms), $known);
+                if (count($matches) === 1) {
+                    $aliases[$path] = key($matches);
+                }
+            }
+        }
+    }
+    return $aliases;
+}
+
 function erics_site_quality_search_state()
 {
     $state = get_option('erics_site_quality_search', array());
@@ -120,6 +188,18 @@ function erics_site_quality_search_ask(array $g, $start, $end)
         $pages[$path][0] += (int) round((float) ($row['clicks'] ?? 0));
         $pages[$path][1] += $shown;
         $pages[$path][2] += (float) ($row['position'] ?? 0) * $shown;
+    }
+    $aliases = erics_site_quality_search_aliases(array_keys($pages));
+    if (is_wp_error($aliases)) {
+        return $aliases;
+    }
+    foreach ($aliases as $from => $to) {
+        $base = $pages[$to] ?? array(0, 0, 0.0);
+        foreach ($base as $i => $n) {
+            $base[$i] += $pages[$from][$i];
+        }
+        $pages[$to] = $base;
+        unset($pages[$from]);
     }
     return $pages;
 }
@@ -294,13 +374,70 @@ function erics_site_quality_inspection_queue($wpdb, $budget)
     $from = "FROM $pages p LEFT JOIN $table s ON s.ph=UNHEX(MD5(p.path)) WHERE COALESCE(s.retry_at,0)<=UNIX_TIMESTAMP()";
     $fresh = $wpdb->get_col("SELECT p.path $from AND s.checked IS NULL
         ORDER BY COALESCE(s.impr,0), p.visits DESC, p.path, p.uh LIMIT 80");
-    $old = $wpdb->get_col($wpdb->prepare("SELECT p.path $from AND s.checked < %s
-        ORDER BY s.checked, p.uh LIMIT 80", gmdate('Y-m-d H:i:s', time() - 30 * DAY_IN_SECONDS)));
+    $old = $wpdb->get_col($wpdb->prepare("SELECT p.path $from AND s.checked IS NOT NULL AND (s.retry_at > 0 OR s.checked < %s)
+        ORDER BY (s.retry_at > 0) DESC, s.checked, p.uh LIMIT 80", gmdate('Y-m-d H:i:s', time() - 30 * DAY_IN_SECONDS)));
     $paths = array();
     for ($i = 0; $i < min($budget, 80) && ($fresh || $old); $i++) {
         $paths[] = $old && (!$fresh || ($budget - $i) % 5 === 1) ? array_shift($old) : array_shift($fresh);
     }
     return array_unique($paths);
+}
+
+// Ask for the WordPress permalink first. Only try alternate spellings when
+// Google explicitly has no record of this URL. A crawl or exclusion is final.
+// A second request costs the same quota as the first, even on an HTTP error.
+function erics_site_quality_inspect_path($url, $property, $home, $path, $deadline)
+{
+    $original = null;
+    $forms = erics_site_quality_search_forms($path);
+    $aliases = null;
+    foreach ($forms as $candidate) {
+        if ($original !== null) {
+            // Do not borrow a verdict from another local page, even when its URL looks equivalent.
+            if ($aliases === null) {
+                $aliases = erics_site_quality_search_aliases($forms);
+                if (is_wp_error($aliases)) {
+                    return $aliases;
+                }
+            }
+            if (($aliases[$candidate] ?? null) !== $path) {
+                continue;
+            }
+            if (microtime(true) >= $deadline || erics_site_quality_inspect_budget() < 1) {
+                return new WP_Error('esq_google_wait');
+            }
+        }
+        $answer = erics_site_quality_google_call($url, array(
+            'inspectionUrl' => $home . $candidate,
+            'siteUrl'       => $property,
+            'languageCode'  => 'en-US',
+        ));
+        if (is_wp_error($answer) && in_array($answer->get_error_code(), array('esq_google_wait', 'esq_google', 'esq_not_connected'), true)) {
+            return $answer; // No token, so Google was never asked.
+        }
+        erics_site_quality_inspect_budget(1);
+        if (is_wp_error($answer)) {
+            if ($original !== null && in_array($answer->get_error_code(), array('esq_google_400', 'esq_google_404'), true)) {
+                continue;
+            }
+            return $answer;
+        }
+        $result = $answer['inspectionResult']['indexStatusResult'] ?? array();
+        if (!in_array($result['verdict'] ?? '', array('PASS', 'NEUTRAL', 'FAIL'), true)) {
+            return new WP_Error('esq_google_response');
+        }
+        if ($result['verdict'] === 'PASS') {
+            return $result;
+        }
+        $original = $original ?? $result;
+        if ($result['verdict'] !== 'NEUTRAL' || ($result['coverageState'] ?? '') !== 'URL is unknown to Google'
+            || !empty($result['lastCrawlTime']) || !empty($result['googleCanonical'])
+            || ($result['robotsTxtState'] ?? '') === 'DISALLOWED'
+            || strpos($result['indexingState'] ?? '', 'BLOCKED_') === 0) {
+            break;
+        }
+    }
+    return $original;
 }
 
 /**
@@ -333,24 +470,17 @@ function erics_site_quality_inspect_some($seconds = 8, &$changed = null)
                 break 2;
             }
             $sent++;
-            $answer = erics_site_quality_google_call($url, array(
-                'inspectionUrl' => $home . $path,
-                'siteUrl'       => $g['property'],
-                'languageCode'  => 'en-US',
-            ));
-            if (is_wp_error($answer) && in_array($answer->get_error_code(), array('esq_google_wait', 'esq_google', 'esq_not_connected'), true)) {
-                // No key to ask with (none is due yet in the background, the renewal failed, or the link is gone):
-                // Google was not asked, so none of the day's checks is spent.
+            $status = erics_site_quality_inspect_path($url, $g['property'], $home, $path, $deadline);
+            if (is_wp_error($status) && in_array($status->get_error_code(), array('esq_google_wait', 'esq_google', 'esq_not_connected'), true)) {
                 break 2;
             }
-            erics_site_quality_inspect_budget(1);
-            if (is_wp_error($answer)) {
-                if ($answer->get_error_code() === 'esq_google_429') {
+            if (is_wp_error($status)) {
+                if ($status->get_error_code() === 'esq_google_429') {
                     // Google's daily allowance is used up: nothing more today.
                     erics_site_quality_inspect_budget(5000);
                     break 2;
                 }
-                if (in_array($answer->get_error_code(), array('esq_google_400', 'esq_google_404'), true)) {
+                if (in_array($status->get_error_code(), array('esq_google_400', 'esq_google_404'), true)) {
                     // An invalid individual URL must not block every other page behind it.
                     $ok = $wpdb->query($wpdb->prepare("INSERT INTO {$table} (ph,path,retry_at)
                         VALUES (UNHEX(MD5(%s)),%s,%d) ON DUPLICATE KEY UPDATE retry_at=VALUES(retry_at)",
@@ -361,11 +491,6 @@ function erics_site_quality_inspect_some($seconds = 8, &$changed = null)
                 }
                 // A failed request says nothing about indexing. Pause the worker instead of retrying
                 // the same URL repeatedly in this dashboard session or replacing a valid result.
-                set_transient('erics_site_quality_inspect_pause', 1, 15 * MINUTE_IN_SECONDS);
-                return 0;
-            }
-            $status = $answer['inspectionResult']['indexStatusResult'] ?? array();
-            if (!in_array($status['verdict'] ?? '', array('PASS', 'NEUTRAL', 'FAIL'), true)) {
                 set_transient('erics_site_quality_inspect_pause', 1, 15 * MINUTE_IN_SECONDS);
                 return 0;
             }
@@ -525,7 +650,7 @@ function erics_site_quality_search_due($wpdb)
     $table = erics_site_quality_search_table($wpdb);
     $pages = erics_site_quality_pages_table($wpdb);
     return (bool) $wpdb->get_var($wpdb->prepare(
-        "SELECT 1 FROM {$pages} p LEFT JOIN {$table} s ON s.ph = UNHEX(MD5(p.path)) WHERE (s.checked IS NULL OR s.checked < %s) AND COALESCE(s.retry_at,0) <= UNIX_TIMESTAMP() LIMIT 1",
+        "SELECT 1 FROM {$pages} p LEFT JOIN {$table} s ON s.ph = UNHEX(MD5(p.path)) WHERE (s.checked IS NULL OR s.retry_at > 0 OR s.checked < %s) AND COALESCE(s.retry_at,0) <= UNIX_TIMESTAMP() LIMIT 1",
         gmdate('Y-m-d H:i:s', time() - 30 * DAY_IN_SECONDS)
     ));
 }

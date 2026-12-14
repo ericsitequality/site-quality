@@ -4,18 +4,27 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
+function erics_site_quality_edit_pattern($path)
+{
+    $forms = array_map('preg_quote', erics_site_quality_search_forms($path));
+    while (count($forms) > 1 && strlen(implode('|', $forms)) > 3399) {
+        array_pop($forms);
+    }
+    return implode('|', $forms);
+}
+
 // Ask for just the affected URLs on one edit date. Missing rows stay unknown.
 // Keep the anchored RE2 expression below the Search Console filter length limit.
 function erics_site_quality_edit_clicks($g, $range, $paths)
 {
     $url = erics_site_quality_google_api('search') . '/webmasters/v3/sites/' . rawurlencode($g['property']) . '/searchAnalytics/query';
-    $pattern = '^' . preg_quote(erics_site_quality_origin()) . '(' . implode('|', array_map('preg_quote', $paths)) . ')$';
+    $pattern = '^' . preg_quote(erics_site_quality_origin()) . '(' . implode('|', array_map('erics_site_quality_edit_pattern', $paths)) . ')$';
     if (strlen($pattern) > 4096) {
         return null;
     }
     $response = erics_site_quality_google_call($url, array(
         'startDate' => $range[0], 'endDate' => $range[1], 'type' => 'web', 'dataState' => 'final',
-        'dimensions' => array('page'), 'rowLimit' => 100,
+        'dimensions' => array('page'), 'rowLimit' => max(100, count($paths) * 4),
         'dimensionFilterGroups' => array(array('filters' => array(array(
             'dimension' => 'page', 'operator' => 'includingRegex', 'expression' => $pattern,
         )))),
@@ -23,11 +32,19 @@ function erics_site_quality_edit_clicks($g, $range, $paths)
     if (is_wp_error($response) || (!isset($response['rows']) && empty($response['responseAggregationType']))) {
         return null;
     }
-    $out = array();
+    $clicks = array();
     foreach ($response['rows'] ?? array() as $row) {
         $path = erics_site_quality_search_path($row['keys'][0] ?? '');
-        if (in_array($path, $paths, true) && is_numeric($row['clicks'] ?? null)) {
-            $out[$path] = (int) $row['clicks'];
+        if ($path !== null && is_numeric($row['clicks'] ?? null)) {
+            $clicks[$path] = ($clicks[$path] ?? 0) + (int) $row['clicks'];
+        }
+    }
+    $aliases = erics_site_quality_search_aliases(array_keys($clicks), $paths);
+    $out = array();
+    foreach ($clicks as $path => $count) {
+        $path = $aliases[$path] ?? $path;
+        if (in_array($path, $paths, true)) {
+            $out[$path] = ($out[$path] ?? 0) + $count;
         }
     }
     return $out;
@@ -57,7 +74,7 @@ function erics_site_quality_edit_work($wpdb, $now)
     $paths = array();
     $length = 0;
     foreach ($jobs as $job) {
-        $cost = strlen(preg_quote($job->path)) + 1;
+        $cost = strlen(erics_site_quality_edit_pattern($job->path)) + 1;
         if ($length + $cost > 3400) {
             break;
         }

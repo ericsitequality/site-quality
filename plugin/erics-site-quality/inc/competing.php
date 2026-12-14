@@ -136,6 +136,14 @@ function erics_site_quality_compete_import($day, $rows)
         if (!$paths) {
             continue;
         }
+        $aliases = erics_site_quality_search_aliases(array_keys($paths));
+        if (is_wp_error($aliases)) {
+            throw new RuntimeException('Page lookup failed');
+        }
+        foreach ($aliases as $from => $to) {
+            $paths[$to] = array_merge($paths[$to] ?? array(), $paths[$from]);
+            unset($paths[$from]);
+        }
         $in = implode(',', array_fill(0, count($paths), '%s'));
         $pages = $wpdb->get_results($wpdb->prepare("SELECT x.path, x.pid FROM {$p}pages x LEFT JOIN {$p}out o ON o.uh=x.uh
             WHERE x.path IN ($in) AND x.pid > 0 AND o.uh IS NULL", array_keys($paths)));
