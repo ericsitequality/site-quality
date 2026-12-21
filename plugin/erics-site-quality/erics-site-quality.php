@@ -5,7 +5,7 @@
  * Author: Eric Lancheres
  * Author URI: https://ericsitequality.com/
  * Description: Measures how long real people stay on each page. No cookies, no visitor IDs.
- * Version: 0.23.1
+ * Version: 0.23.2
  * Requires at least: 6.0
  * Requires PHP: 7.4
  * License: GPLv2 or later
@@ -18,7 +18,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('ERICS_SITE_QUALITY_VERSION', '0.23.1');
+define('ERICS_SITE_QUALITY_VERSION', '0.23.2');
 define('ERICS_SITE_QUALITY_FILE', __FILE__);
 
 require_once __DIR__ . '/inc/schema.php';
@@ -52,7 +52,7 @@ function erics_site_quality_install()
     $had = (string) get_option('erics_site_quality_version', '');
     // MariaDB can report existing integer types differently to dbDelta. Avoid rebuilding the
     // historical tables when only the new report tables and one path index are needed.
-    if (in_array($had, array('0.19.0', '0.20.0', '0.21.0', '0.22.0', '0.23.0'), true) && ERICS_SITE_QUALITY_VERSION === '0.23.1' && erics_site_quality_plan_ready($wpdb)) {
+    if (in_array($had, array('0.19.0', '0.20.0', '0.21.0', '0.22.0', '0.23.0', '0.23.1', '0.23.2-beta1'), true) && ERICS_SITE_QUALITY_VERSION === '0.23.2' && erics_site_quality_plan_ready($wpdb)) {
         if (version_compare($had, '0.23.0', '<')) {
             dbDelta(erics_site_quality_coverage_schema($wpdb->prefix, $wpdb->get_charset_collate()));
         }

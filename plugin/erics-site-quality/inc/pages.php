@@ -1331,6 +1331,36 @@ function erics_site_quality_step_finish($wpdb, array $state)
     $first = erics_site_quality_first_day($wpdb);
     $covered = $first !== null && $first <= $state['since'] ? 1 : 0;
 
+    erics_site_quality_classify($wpdb, $linked, $year);
+
+    // Today's pages by level, kept for the site score over time; then the whole site over time, for all visits
+    // and for the ones from Google.
+    erics_site_quality_levels_keep($wpdb, (string) $state['period']);
+    $state['site'] = erics_site_quality_site_series($wpdb, (string) $state['period']);
+
+    // The five-minute counts of arrivals are only needed for the last hour: a day of them is plenty.
+    $wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->prefix}esq_live WHERE slot < %d", intdiv(time(), 300) - 288));
+
+    $state['phase'] = 'done';
+    $state['built'] = time();
+    $state['shown'] = (string) $state['period'];
+    $state['shown_from'] = (string) $state['since'];
+    $state['shown_to'] = (string) ($state['until'] ?? gmdate('Y-m-d'));
+    $state['covered'] = $covered;
+    if (!empty($state['full'])) {
+        $state['full_at'] = time();
+    }
+    unset($state['cursor'], $state['total'], $state['full']);
+    return $state;
+}
+
+// The same rules apply during the scheduled build and an individual URL inspection.
+// $where, when present, is an internal prepared condition for one page.
+function erics_site_quality_classify($wpdb, $linked, $year, $where = '')
+{
+    list($daily) = erics_site_quality_tables($wpdb);
+    $rules = erics_site_quality_rules();
+    $pages = erics_site_quality_pages_table($wpdb);
     // The signs (see erics_site_quality_signs()) are worked out twice: from all visits by people, and from the
     // visits that came from Google alone. $score names the column each reading uses. What Google says about a
     // page needs Search Console connected; without it only the reading score and the length can speak.
@@ -1366,7 +1396,7 @@ function erics_site_quality_step_finish($wpdb, array $state)
             + IF({$year} = 1 AND rclicks = 0 AND yclicks >= " . (int) $rules['lost_clicks'] . " AND NOT {$out} AND NOT {$placed} AND {$kept}, 16, 0)
             + IF({$score} IS NULL AND kind IN ('post', 'page') AND NOT {$usual} AND words IS NOT NULL AND words < " . (int) $rules['thin_words'] . ", 32, 0))";
     };
-    $wpdb->query("UPDATE {$pages} SET signs = " . $signs('score', 'quick') . ', gsigns = ' . $signs('gscore', 'gquick'));
+    $changed = $wpdb->query("UPDATE {$pages} SET signs = " . $signs('score', 'quick') . ', gsigns = ' . $signs('gscore', 'gquick') . $where);
     // The level: 1 low (a sign of low quality: bits 1, 2, 32), 2 good, 3 fair; while the page has no score, 4 when
     // Google sends nobody to it (bits 4, 8, 16) and 0 otherwise. The reason shown first is the strongest sign:
     // Google's refusal (5), readers leaving (2), few words (4), then no Google visits whether it never had them or
@@ -1377,28 +1407,8 @@ function erics_site_quality_step_finish($wpdb, array $state)
     $cls = function ($bits, $score) use ($good) {
         return "IF({$bits} & 35, 1, IF({$score} IS NULL, IF({$bits} & 28, 4, 0), IF({$score} >= {$good}, 2, 3)))";
     };
-    $wpdb->query(
+    return $changed !== false && $wpdb->query(
         "UPDATE {$pages} SET why = " . $why('signs') . ', cls = ' . $cls('signs', 'score') . ',
-                gwhy = ' . $why('gsigns') . ', gcls = ' . $cls('gsigns', 'gscore')
-    );
-
-    // Today's pages by level, kept for the site score over time; then the whole site over time, for all visits
-    // and for the ones from Google.
-    erics_site_quality_levels_keep($wpdb, (string) $state['period']);
-    $state['site'] = erics_site_quality_site_series($wpdb, (string) $state['period']);
-
-    // The five-minute counts of arrivals are only needed for the last hour: a day of them is plenty.
-    $wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->prefix}esq_live WHERE slot < %d", intdiv(time(), 300) - 288));
-
-    $state['phase'] = 'done';
-    $state['built'] = time();
-    $state['shown'] = (string) $state['period'];
-    $state['shown_from'] = (string) $state['since'];
-    $state['shown_to'] = (string) ($state['until'] ?? gmdate('Y-m-d'));
-    $state['covered'] = $covered;
-    if (!empty($state['full'])) {
-        $state['full_at'] = time();
-    }
-    unset($state['cursor'], $state['total'], $state['full']);
-    return $state;
+                gwhy = ' . $why('gsigns') . ', gcls = ' . $cls('gsigns', 'gscore') . $where
+    ) !== false;
 }

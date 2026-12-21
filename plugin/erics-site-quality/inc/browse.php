@@ -94,6 +94,24 @@ function erics_site_quality_data_part($wpdb, &$after, $keys = null)
     return $out;
 }
 
+// Inspection time is distinct from Google's last crawl. Restrict this read to
+// the displayed page of results and keep the compact row and export format intact.
+function erics_site_quality_inspection_times($wpdb, $keys)
+{
+    if ($keys === array() || !function_exists('erics_site_quality_google') || !erics_site_quality_google()) {
+        return array();
+    }
+    $filter = $keys === null ? '' : ' AND p.uh IN (' . erics_site_quality_page_keys($keys) . ')';
+    $rows = $wpdb->get_results("SELECT p.path,s.checked FROM {$wpdb->prefix}esq_pages p
+        STRAIGHT_JOIN {$wpdb->prefix}esq_search s ON s.ph = UNHEX(MD5(p.path))
+        WHERE p.idx=s.idx AND s.checked IS NOT NULL $filter LIMIT 2000");
+    $times = array();
+    foreach ((array) $rows as $row) {
+        $times[$row->path] = strtotime($row->checked . ' UTC');
+    }
+    return $times;
+}
+
 /** What the screen needs to know about the summary as a whole. */
 function erics_site_quality_data_about($wpdb, $keys = null, $ids = null)
 {
@@ -112,6 +130,7 @@ function erics_site_quality_data_about($wpdb, $keys = null, $ids = null)
         // Anything recorded today or yesterday means the measuring is running.
         'collecting' => (bool) $wpdb->get_var($wpdb->prepare("SELECT 1 FROM {$daily} WHERE day >= %s LIMIT 1", gmdate('Y-m-d', time() - 86400))),
         // Google's phrases about a page's place in its index; a row names one by its place in this list.
+        'checked'    => erics_site_quality_inspection_times($wpdb, $keys),
         'said'       => array_values((array) ($state['said'] ?? array(''))),
         // The whole site over time, and the visits a page or a step of a timeline needs before its figures are read.
         'site'       => $state['site'] ?? null,

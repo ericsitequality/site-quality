@@ -271,6 +271,13 @@ add_action('wp_ajax_erics_site_quality', function () {
             }
             wp_send_json(array('ok' => true, 'place' => erics_site_quality_menu_place()));
             break;
+        case 'recheck_index':
+            if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || !ctype_digit($text('pid'))) {
+                wp_send_json(array('error' => 'page'), 400);
+            }
+            require_once __DIR__ . '/recheck.php';
+            wp_send_json(erics_site_quality_recheck_index((int) $text('pid'), $text('path')));
+            break;
         case 'google_work':
             $work = erics_site_quality_search_work(8);
             $status = erics_site_quality_google_status();

@@ -1586,6 +1586,70 @@
     });
     return text;
   }
+  var checking = '', checkNote = null, checkTimer = 0;
+  function canInspect(r) {
+    return r && linked() && !cfg.demo && !isOff(r) && !isMoved(r) && r[F.PATH];
+  }
+  function checkDate(r) {
+    var at = about.checked && about.checked[r[F.PATH]];
+    if (!at) return r[F.IDX] ? '—' : 'Never';
+    var d = new Date(at * 1000), now = new Date();
+    var text = now.toDateString() === d.toDateString() ? d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+      : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    return '<time title="' + esc(d.toLocaleString()) + '" datetime="' + d.toISOString() + '">' + esc(text) + '</time>';
+  }
+  function inspectionNotice(message, pending) {
+    clearTimeout(checkTimer);
+    if (!checkNote) {
+      checkNote = document.createElement('div');
+      checkNote.className = 'esq-check-result';
+      checkNote.setAttribute('role', 'status');
+      root.appendChild(checkNote);
+    }
+    checkNote.textContent = message;
+    if (!pending) checkTimer = setTimeout(function () { checkNote.remove(); checkNote = null; }, 5500);
+  }
+  function recheckIndex(r) {
+    if (!canInspect(r)) return;
+    if (checking) { inspectionNotice('Checking ' + checking, true); return; }
+    var path = r[F.PATH], tries = 0;
+    var messages = {
+      busy: 'Search Console is syncing. Try again shortly.',
+      page: 'This URL has changed. Refresh the list.',
+      paused: 'Checks are paused. Try again later.',
+      quota: 'Daily inspection limit reached. Try again tomorrow.',
+      disconnected: 'Reconnect Search Console to check this URL.',
+      storage: 'Could not save this inspection. Try again.',
+      denied: 'Reload this screen to check the URL.'
+    };
+    checking = path;
+    drawDetail();
+    inspectionNotice('Checking ' + path, true);
+    function request() {
+      return api('recheck_index', { pid: r[F.PID] || 0, path: path }).then(function (a) {
+        if (a && a.error === 'busy' && ++tries < 3) {
+          return new Promise(function (resolve) { setTimeout(resolve, 1500); }).then(request);
+        }
+        if (!a || (a.idx !== 1 && a.idx !== 2)) {
+          inspectionNotice((a && messages[a.error]) || 'Could not verify index status. Try again later.');
+          return;
+        }
+        var status = a.idx === 1 ? (r[F.IDX] === 2 ? 'Now indexed' : 'Indexed') : 'Not indexed';
+        if (a.recent) status += ' (checked less than a minute ago)';
+        // A recovered page can disappear from the current filter. Keep its result visible.
+        inspectionNotice(status + ' · ' + path);
+        if (!a.published) return build(null, true);
+        return fetchData();
+      });
+    }
+    request().catch(function () {
+      inspectionNotice('Could not verify index status. Try again later.');
+    }).then(function () {
+      checking = '';
+      drawDetail();
+    });
+  }
+
   function drawDetail() {
     el.dtabs.innerHTML = DTABS.map(function (n, i) {
       return '<button type="button" role="tab" class="' + (S.dtab === i ? 'on' : '') + '" aria-selected="' + (S.dtab === i) + '" data-dtab="' + i + '">' + n + '</button>';
@@ -1628,10 +1692,13 @@
         (r[F.PLAN] ? (r[F.PLAN] < 6 ? kv('Plan', L.PLANS[r[F.PLAN]]) : '') +
           (r[F.NOTE] ? '<div><span title="Note">Note</span><span title="' + esc(r[F.NOTE]) + '">' + esc(r[F.NOTE]) + '</span></div>' : '') +
           (compare ? '' : resultDetails(r, kv)) : '') + '</div>' +
-      (linked() && (!compare || wide) ? '<div class="esq-kv nums goog"><div><span>Google Search Console</span><span></span></div>' +
+      (linked() && (!compare || wide) ? '<div class="esq-kv nums goog"><div><span>Google Search Console</span>' +
+        (canInspect(r) ? '<button type="button" class="esq-link" data-recheck aria-label="Recheck index status" title="Check this URL in Google Search Console"' +
+          (checking ? ' disabled' : '') + '>' + (checking === r[F.PATH] ? 'Checking…' : 'Recheck index') + '</button>' : '') + '</div>' +
+        kv('Index checked', checkDate(r)) +
         kv('Impressions, ' + esc(days), num(r[F.IMPR])) + kv('Clicks, ' + esc(days), num(r[F.CLICKS])) +
         kv('Clicks, last 3 months', num(r[F.RC])) + kv('Clicks, last 12 months', num(r[F.YC])) + kv('Impressions, last 12 months', num(r[F.YI])) +
-        kv('Average place in Google', r[F.POS] == null ? '' : (r[F.POS] / 10).toLocaleString('en-US')) + kv('Last read by Google', dayText(r[F.READ])) + '</div>' : '') +
+        kv('Average place in Google', r[F.POS] == null ? '' : (r[F.POS] / 10).toLocaleString('en-US')) + kv('Last crawled by Google', dayText(r[F.READ])) + '</div>' : '') +
       '<div class="esq-kv nums meas"><div><span>Measured on this site</span><span></span></div>' +
         kv('Score', scoreHtml(r[P.SCORE], r)) +
         kv('Human visits', num(visits)) + kv('From Google', num(r[F.GOOGLE])) + kv('Median time on page', clock(r[P.MED])) +
@@ -2054,6 +2121,7 @@
     }
     var n = pickedN > 1 ? pickedN : 1, many = n > 1, url = cfg.origin + r[F.PATH];
     var items = many ? [] : [['open', 'Open URL']];
+    if (!many && canInspect(r)) items.push(['recheck', checking === r[F.PATH] ? 'Checking index…' : 'Recheck index status']);
     if (!many && r[F.PID] > 0 && !isOff(r) && !isMoved(r) && (!cfg.demo || cfg.readerDemo)) {
       items.push(['readers', 'View reader activity']);
     }
@@ -2084,6 +2152,7 @@
     }
     openMenu(here, items, '', function (v) {
       if (v === 'open') window.open(url, '_blank', 'noopener');
+      else if (v === 'recheck') recheckIndex(r);
       else if (v === 'readers') {
         var readerUrl = new URL(url);
         readerUrl.searchParams.set('esq_readers', '1');
@@ -3110,6 +3179,7 @@
   }
 
   root.addEventListener('click', function (e) {
+    if (e.target.closest('[data-recheck]')) { recheckIndex(selRow); return; }
     var button = e.target.closest('[data-actions],[data-impact],[data-stage]');
     if (button) {
       closeMenu();

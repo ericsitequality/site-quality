@@ -668,6 +668,10 @@
 #esq .esq-kv > div > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 #esq .esq-kv.esq-kv > div:first-child { grid-template-columns: minmax(0, 1fr) 0; }
 #esq .esq-kv.goog > div:first-child span { color: #4f78e0; }
+#esq .esq-kv.goog > div:first-child { grid-template-columns: minmax(0, 1fr) auto; column-gap: 5px; }
+#esq .esq-kv.goog [data-recheck] { height: 20px; font-size: calc(11px + var(--esq-plus, 0px)); line-height: 18px; text-transform: none; letter-spacing: 0; }
+#esq .esq-kv.goog [data-recheck]:disabled { color: #757e93; cursor: progress; }
+#esq .esq-check-result { position: absolute; z-index: 36; left: 50%; transform: translateX(-50%); bottom: 24px; max-width: 90%; padding: 9px 15px; background: #263453; color: white; border-radius: 5px; font-size: calc(13px + var(--esq-plus, 0px)); font-weight: 500; box-shadow: 0 2px 8px #1d285326; overflow-wrap: anywhere; pointer-events: none; }
 #esq .esq-kv.meas > div:first-child span { color: #23935f; }
 
 /* The big graph: the names of its lines, each of the dotted ones with a box that switches it on and off. */
